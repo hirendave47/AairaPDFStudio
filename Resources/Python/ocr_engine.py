@@ -482,6 +482,79 @@ def locate_text(page: pymupdf.Page, target_text: str, mode: str = "exact",
     }
 
 
+def _normalize_ocr_text(text: str, numeric_only: bool = False) -> str:
+    """Normalize whitespace and punctuation/common OCR confusions for fallback matching inside a bbox."""
+    cleaned = normalize_whitespace(text).lower().replace(",", "").replace(" ", "")
+    if numeric_only:
+        cleaned = (
+            cleaned.replace(".", "")
+            .replace("o", "0")
+            .replace("i", "1")
+            .replace("l", "1")
+            .replace("s", "5")
+            .replace("b", "8")
+        )
+    return cleaned
+
+
+def locate_in_bbox_ocr(lines: list[dict], bbox: list[float], target_text: str,
+                       padding: float = 1.5) -> list[list[float]]:
+    """Fallback OCR matcher scoped strictly to an explicit ``bbox`` when exact text was OCR-garbled."""
+    if not lines or len(bbox) != 4:
+        return []
+    clip = pymupdf.Rect([float(v) for v in bbox]) + (-4.0, -4.0, 4.0, 4.0)
+    is_numeric = bool(re.search(r"\d", target_text))
+    norm_target = _normalize_ocr_text(target_text, numeric_only=is_numeric)
+
+    intersecting_words: list[dict] = []
+    intersecting_lines: list[dict] = []
+    for line in lines:
+        lr = pymupdf.Rect(line["rect"])
+        if not lr.intersects(clip):
+            continue
+        intersecting_lines.append(line)
+        for word in line.get("words") or []:
+            wr = pymupdf.Rect(word["rect"])
+            if wr.intersects(clip):
+                intersecting_words.append(word)
+
+    # 1. Try normalized contiguous word-span matching inside the bbox.
+    if norm_target and intersecting_words:
+        for start in range(len(intersecting_words)):
+            combined = ""
+            group: list[dict] = []
+            for end in range(start, min(len(intersecting_words), start + 8)):
+                combined += _normalize_ocr_text(intersecting_words[end]["text"], numeric_only=is_numeric)
+                group.append(intersecting_words[end])
+                if combined == norm_target or (len(norm_target) >= 4 and norm_target in combined):
+                    x0 = min(w["rect"][0] for w in group) - padding
+                    y0 = min(w["rect"][1] for w in group) - padding
+                    x1 = max(w["rect"][2] for w in group) + padding
+                    y1 = max(w["rect"][3] for w in group) + padding
+                    return [[round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]]
+                if len(combined) > len(norm_target) + 4:
+                    break
+
+    # 2. Try normalized line-level match inside the bbox.
+    if norm_target:
+        for line in intersecting_lines:
+            norm_line = _normalize_ocr_text(line["text"], numeric_only=is_numeric)
+            if norm_line == norm_target or (len(norm_target) >= 4 and norm_target in norm_line):
+                r = pymupdf.Rect(line["rect"])
+                return [[round(r.x0 - padding, 2), round(r.y0 - padding, 2),
+                         round(r.x1 + padding, 2), round(r.y1 + padding, 2)]]
+
+    # 3. If bbox tightly encloses 1-3 OCR words (a single table cell), target those words directly.
+    if 1 <= len(intersecting_words) <= 3:
+        x0 = min(w["rect"][0] for w in intersecting_words) - padding
+        y0 = min(w["rect"][1] for w in intersecting_words) - padding
+        x1 = max(w["rect"][2] for w in intersecting_words) + padding
+        y1 = max(w["rect"][3] for w in intersecting_words) + padding
+        return [[round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]]
+
+    return []
+
+
 def ocr_page_text(page_number: int, pdf_path: str, dpi: int = 300, language: str = "eng",
                   preprocess: dict | None = None) -> dict:
     doc = pymupdf.open(pdf_path)

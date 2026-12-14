@@ -716,14 +716,31 @@ struct AIEditorPanel: View {
         let activeReport = state.validationReport ?? result.verification
         let tint = validationTint(activeReport)
 
+        let hasRepairableIssues = (activeReport?.failures.isEmpty == false)
+            || (activeReport?.warnings.isEmpty == false)
+            || result.operations.contains(where: { $0.isWarning || $0.status == "error" })
+
         return VStack(alignment: .leading, spacing: 8) {
             SectionHeader("Validation & export", systemImage: "checkmark.shield") {
-                Button("Re-validate") {
-                    state.startRetryValidation()
+                HStack(spacing: 8) {
+                    if hasRepairableIssues {
+                        Button {
+                            state.startFixExecutionIssuesWithAI()
+                        } label: {
+                            Label("Fix with AI", systemImage: "wand.and.stars")
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                        .disabled(state.isBusy)
+                        .help("Ask the AI to inspect and repair the failed or warned edits")
+                    }
+                    Button("Re-validate") {
+                        state.startRetryValidation()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                    .disabled(state.isBusy)
                 }
-                .buttonStyle(.link)
-                .font(.caption2)
-                .disabled(state.isBusy)
             }
 
             if let verification = activeReport {

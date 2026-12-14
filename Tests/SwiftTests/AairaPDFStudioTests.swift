@@ -939,4 +939,91 @@ final class AairaPDFStudioTests: XCTestCase {
         let tight = PromptLibrary.documentContext(document: scannedDoc, ocr: [1: longOCR], characterBudget: 900)
         XCTAssertTrue(tight.contains("read_page"))
     }
+
+    func testValidatorBlocksCollidingReplacementsWithoutBBoxAndFuzzySearchFindsGarbledOCR() throws {
+        let doc = sampleDocument(pageCount: 1, scannedPages: [1], texts: [:])
+        let ocrPage = OCRPageResult(
+            page: 1,
+            lines: [
+                OCRLine(
+                    text: "85044090 13,135.59",
+                    rect: CGRect(x: 40, y: 200, width: 320, height: 12),
+                    confidence: 0.95,
+                    words: [
+                        OCRWord(text: "85044090", rect: CGRect(x: 40, y: 200, width: 60, height: 12), confidence: 0.95),
+                        OCRWord(text: "13,135.59", rect: CGRect(x: 300, y: 200, width: 60, height: 12), confidence: 0.95),
+                    ]
+                ),
+                OCRLine(
+                    text: "84733099 13,135.59",
+                    rect: CGRect(x: 40, y: 230, width: 320, height: 12),
+                    confidence: 0.95,
+                    words: [
+                        OCRWord(text: "84733099", rect: CGRect(x: 40, y: 230, width: 60, height: 12), confidence: 0.95),
+                        OCRWord(text: "13,135.59", rect: CGRect(x: 300, y: 230, width: 60, height: 12), confidence: 0.95),
+                    ]
+                ),
+                OCRLine(
+                    text: "Tax 1,182,20",
+                    rect: CGRect(x: 40, y: 260, width: 200, height: 12),
+                    confidence: 0.88,
+                    words: [
+                        OCRWord(text: "Tax", rect: CGRect(x: 40, y: 260, width: 30, height: 12), confidence: 0.9),
+                        OCRWord(text: "1,182,20", rect: CGRect(x: 180, y: 260, width: 60, height: 12), confidence: 0.85),
+                    ]
+                ),
+            ],
+            imageSize: CGSize(width: 595, height: 842),
+            duration: 0.2,
+            engine: "vision"
+        )
+
+        var op1 = PlanOperation(id: "op-1", type: "replace_text")
+        op1.page = 1
+        op1.targetText = "13,135.59"
+        op1.replacementText = "15,135.59"
+
+        var op2 = PlanOperation(id: "op-2", type: "replace_text")
+        op2.page = 1
+        op2.targetText = "13,135.59"
+        op2.replacementText = "16,143.89"
+
+        let collidingPlan = ModificationPlan(
+            summary: "Update two items",
+            operations: [op1, op2]
+        )
+        let collidingIssues = ModificationPlanValidator.validate(
+            collidingPlan,
+            document: doc,
+            ocrAvailable: true,
+            ocr: [1: ocrPage]
+        )
+        XCTAssertTrue(collidingIssues.contains { $0.severity == .error && $0.message.contains("bbox is required") })
+
+        op1.bbox = [300, 200, 360, 212]
+        op2.bbox = [300, 230, 360, 242]
+        let disambiguatedPlan = ModificationPlan(
+            summary: "Update two items with bboxes",
+            operations: [op1, op2]
+        )
+        let cleanIssues = ModificationPlanValidator.validate(
+            disambiguatedPlan,
+            document: doc,
+            ocrAvailable: true,
+            ocr: [1: ocrPage]
+        )
+        XCTAssertFalse(cleanIssues.contains { $0.severity == .error })
+        XCTAssertFalse(cleanIssues.contains { $0.message.contains("matched 2 occurrences") })
+
+        let searchPayload = AIPlanner.executeSearchTool(
+            query: "1,182.20",
+            pageSpec: .single(1),
+            mode: "exact",
+            document: doc,
+            ocr: [1: ocrPage],
+            pdfDocument: nil
+        )
+        XCTAssertTrue(searchPayload.contains("ocr_fuzzy"))
+        XCTAssertTrue(searchPayload.contains("1,182,20"))
+    }
 }

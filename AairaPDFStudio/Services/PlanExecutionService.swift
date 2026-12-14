@@ -165,4 +165,81 @@ actor PlanExecutionService {
         try? await WorkspaceManager.shared.writeReport(report, to: job)
         return result
     }
+
+    struct DryRunReport: Sendable {
+        let failures: [String]
+        let warnings: [String]
+    }
+
+    /// Executes a candidate plan against a scratch temp file (skipping visual diffing)
+    /// so the AI planner can inspect real engine/verification failures before finalizing.
+    func dryRun(plan: ModificationPlan,
+                sourceURL: URL,
+                pythonExecutable: String,
+                ocrResults: [Int: OCRPageResult] = [:],
+                ocrLanguage: String = "eng") async throws -> DryRunReport {
+        let scratchDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aaira-dryrun-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratchDir) }
+
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let decoder = JSONDecoder()
+
+        var operations: [JSONValue] = []
+        for operation in plan.operations {
+            let data = try encoder.encode(operation)
+            operations.append(try decoder.decode(JSONValue.self, from: data))
+        }
+
+        let outputURL = scratchDir.appendingPathComponent("dryrun.pdf")
+        var args: [String: JSONValue] = [
+            "schema_version": .string(plan.schemaVersion),
+            "operations": .array(operations),
+            "job_dir": .string(scratchDir.path),
+            "ocr_language": .string(ocrLanguage),
+            "image_quality": .int(85),
+            "compression_level": .string("lossless"),
+            "allow_user_paths": .bool(false)
+        ]
+        if ocrResults.values.contains(where: { !$0.lines.isEmpty }),
+           let sidecarData = try? WorkspaceManager.encodeOCRSidecarData(ocrResults) {
+            let sidecarURL = scratchDir.appendingPathComponent("ocr_sidecar.json")
+            try? sidecarData.write(to: sidecarURL, options: .atomic)
+            args["ocr_sidecar"] = .string(sidecarURL.path)
+        }
+
+        let response = try await PythonBridge.shared.call(
+            command: "execute",
+            pdf: sourceURL.path,
+            output: outputURL.path,
+            args: args,
+            pythonExecutable: pythonExecutable,
+            timeout: 180
+        )
+        let payload = try PythonBridge.shared.decode(EngineExecutionPayload.self, from: response)
+
+        var failures: [String] = []
+        var warnings: [String] = []
+        for opResult in payload.operations {
+            let opLabel = opResult.id ?? opResult.type ?? "operation"
+            let msg = opResult.message ?? ""
+            if opResult.status == "error" || opResult.isWarning {
+                failures.append("Operation [\(opLabel)] (\(opResult.type ?? "")): \(msg.isEmpty ? "returned \(opResult.status ?? "warning")" : msg)")
+            }
+        }
+        if let verification = payload.verification {
+            for check in verification.failures {
+                failures.append("Verification failed (\(check.name)): \(check.detail)")
+            }
+            for check in verification.warnings where check.name.hasPrefix("Text present") || check.name.hasPrefix("Text absent") {
+                failures.append("Verification warning (\(check.name)): \(check.detail)")
+            }
+            for check in verification.warnings where !check.name.hasPrefix("Text present") && !check.name.hasPrefix("Text absent") {
+                warnings.append("\(check.name): \(check.detail)")
+            }
+        }
+        return DryRunReport(failures: failures, warnings: warnings)
+    }
 }

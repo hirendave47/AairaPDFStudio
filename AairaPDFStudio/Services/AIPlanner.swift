@@ -45,13 +45,18 @@ struct PlanOutcome: Sendable {
 /// plain JSON planning (and only then pruned `json_schema`) when an endpoint rejects tool calling.
 actor AIPlanner {
     typealias CalculationRunner = @Sendable (_ args: [String: JSONValue]) async throws -> JSONValue
+    typealias DryRunRunner = @Sendable (_ plan: ModificationPlan) async throws -> PlanExecutionService.DryRunReport
 
     private let client: OMLXClient
     private let calculationRunner: CalculationRunner?
+    private let dryRunRunner: DryRunRunner?
 
-    init(client: OMLXClient, calculationRunner: CalculationRunner? = nil) {
+    init(client: OMLXClient,
+         calculationRunner: CalculationRunner? = nil,
+         dryRunRunner: DryRunRunner? = nil) {
         self.client = client
         self.calculationRunner = calculationRunner
+        self.dryRunRunner = dryRunRunner
     }
 
     func generatePlan(instruction: String,
@@ -60,12 +65,13 @@ actor AIPlanner {
                       ocrAvailable: Bool,
                       sourceURL: URL? = nil,
                       pythonExecutable: String? = nil,
+                      ocrLanguage: String = "eng",
                       attachAllScannedImages: Bool = false,
                       maxImageMegapixels: Int = 100,
                       contextLength: Int? = nil,
                       visionContextLength: Int? = nil,
                       enableAgentLoop: Bool = true,
-                      maxAgentSteps: Int = 8,
+                      maxAgentSteps: Int = 14,
                       onStatus: (@Sendable (String) -> Void)? = nil) async throws -> PlanOutcome {
         let config = await client.currentConfig()
         let visionModel = config.visionModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -81,6 +87,23 @@ actor AIPlanner {
             }
         } else {
             resolvedCalcRunner = nil
+        }
+
+        let resolvedDryRunRunner: DryRunRunner?
+        if let dryRunRunner {
+            resolvedDryRunRunner = dryRunRunner
+        } else if let sourceURL, let pythonExecutable, !pythonExecutable.isEmpty {
+            resolvedDryRunRunner = { plan in
+                try await PlanExecutionService.shared.dryRun(
+                    plan: plan,
+                    sourceURL: sourceURL,
+                    pythonExecutable: pythonExecutable,
+                    ocrResults: ocr,
+                    ocrLanguage: ocrLanguage
+                )
+            }
+        } else {
+            resolvedDryRunRunner = nil
         }
 
         // Attach rendered images up front when explicitly requested by the user (up to 4 scanned pages)
@@ -119,6 +142,7 @@ actor AIPlanner {
                     ocrAvailable: ocrAvailable,
                     pdfDocument: pdfDocument,
                     calcRunner: resolvedCalcRunner,
+                    dryRunRunner: resolvedDryRunRunner,
                     visionModel: visionModel,
                     initialAttachedPages: attachedPages,
                     initialImageURLs: imageURLs,
@@ -163,6 +187,7 @@ actor AIPlanner {
         let issues: [PlanIssue]
         let blockingCount: Int
         let needsCalc: Bool
+        let dryRunFailures: Int
     }
 
     private func runAgentLoop(instruction: String,
@@ -171,6 +196,7 @@ actor AIPlanner {
                               ocrAvailable: Bool,
                               pdfDocument: PDFDocument?,
                               calcRunner: CalculationRunner?,
+                              dryRunRunner: DryRunRunner?,
                               visionModel: String,
                               initialAttachedPages: [Int],
                               initialImageURLs: [String],
@@ -221,7 +247,7 @@ actor AIPlanner {
         var transcript: [String] = []
         var sawAnyToolCall = false
 
-        func recordCandidate(_ plan: ModificationPlan, raw: String, issues: [PlanIssue]) {
+        func recordCandidate(_ plan: ModificationPlan, raw: String, issues: [PlanIssue], dryRunFailures: Int = 0) {
             let blockingCount = issues.filter { $0.severity == .error }.count
             let needsCalc = !usedDeterministicCalc
                 && ModificationPlanValidator.missingDeterministicCalculation(plan: plan, instruction: instruction)
@@ -230,14 +256,16 @@ actor AIPlanner {
                 rawResponse: raw,
                 issues: issues,
                 blockingCount: blockingCount,
-                needsCalc: needsCalc
+                needsCalc: needsCalc,
+                dryRunFailures: dryRunFailures
             )
             guard let current = bestCandidate else {
                 bestCandidate = candidate
                 return
             }
-            if candidate.blockingCount < current.blockingCount
-                || (candidate.blockingCount == current.blockingCount && !candidate.needsCalc && current.needsCalc) {
+            let candidateRank = (candidate.blockingCount, candidate.needsCalc ? 1 : 0, candidate.dryRunFailures)
+            let currentRank = (current.blockingCount, current.needsCalc ? 1 : 0, current.dryRunFailures)
+            if candidateRank < currentRank {
                 bestCandidate = candidate
             }
         }
@@ -297,7 +325,8 @@ actor AIPlanner {
                     switch call.name {
                     case "read_page":
                         let pageNum = Self.intValue(args["page"]) ?? 1
-                        let includeCoords = Self.boolValue(args["include_coords"]) ?? false
+                        let hasOCR = !(ocr[pageNum]?.lines.isEmpty ?? true)
+                        let includeCoords = Self.boolValue(args["include_coords"]) ?? hasOCR
                         let text = PromptLibrary.formatFullPage(
                             number: pageNum,
                             document: document,
@@ -408,9 +437,23 @@ actor AIPlanner {
                             let needsCalc = !usedDeterministicCalc
                                 && ModificationPlanValidator.missingDeterministicCalculation(plan: submitted, instruction: instruction)
                             let formattedRaw = call.arguments
-                            recordCandidate(submitted, raw: formattedRaw, issues: issues)
-
                             if blocking.isEmpty && !needsCalc {
+                                if let dryRunRunner, step < maxSteps {
+                                    onStatus?("Step \(step) · Verifying plan against PDF…")
+                                    if let dryReport = try? await dryRunRunner(submitted), !dryReport.failures.isEmpty {
+                                        recordCandidate(submitted, raw: formattedRaw, issues: issues,
+                                                        dryRunFailures: dryReport.failures.count)
+                                        let warnings = issues.filter { $0.severity == .warning }.prefix(4).map { "WARNING: \($0.message)" }
+                                        messages.append(.tool(callID: call.id, name: call.name, content: Self.encodeJSONObject([
+                                            "accepted": false,
+                                            "errors": dryReport.failures,
+                                            "warnings": warnings,
+                                            "instruction": "Dry-run execution against the PDF failed on the items above. Use read_page or search_document to inspect the exact target text/bbox (e.g. pass exact cell bbox to replace_text instead of guessing add_text boxes) and call submit_plan again."
+                                        ])))
+                                        break
+                                    }
+                                }
+                                recordCandidate(submitted, raw: formattedRaw, issues: issues, dryRunFailures: 0)
                                 return PlanOutcome(
                                     plan: submitted,
                                     rawResponse: formattedRaw,
@@ -425,6 +468,7 @@ actor AIPlanner {
                                     usedAgentLoop: true
                                 )
                             }
+                            recordCandidate(submitted, raw: formattedRaw, issues: issues, dryRunFailures: 0)
 
                             var feedback = blocking.map { "ERROR\($0.operationID.map { " [\($0)]" } ?? ""): \($0.message)" }
                             if needsCalc {
@@ -892,6 +936,54 @@ actor AIPlanner {
                     "row": nearestRow?.label ?? "",
                     "row_text": String((nearestRow?.formatted(includeCoords: false) ?? "").prefix(220))
                 ])
+            }
+        }
+
+        if matches.isEmpty && mode != "regex" {
+            let isNumeric = query.rangeOfCharacter(from: .decimalDigits) != nil
+            func normalizeOCR(_ s: String) -> String {
+                var out = s.lowercased()
+                    .replacingOccurrences(of: ",", with: "")
+                    .replacingOccurrences(of: " ", with: "")
+                if isNumeric {
+                    out = out
+                        .replacingOccurrences(of: ".", with: "")
+                        .replacingOccurrences(of: "o", with: "0")
+                        .replacingOccurrences(of: "i", with: "1")
+                        .replacingOccurrences(of: "l", with: "1")
+                        .replacingOccurrences(of: "s", with: "5")
+                        .replacingOccurrences(of: "b", with: "8")
+                }
+                return out
+            }
+            let normQuery = normalizeOCR(query)
+            if normQuery.count >= 3 {
+                for page in targetPages {
+                    guard let ocrPage = ocr[page], !ocrPage.lines.isEmpty else { continue }
+                    let rows = PromptLibrary.groupOCRLinesIntoRows(ocrPage.lines, page: page)
+                    for line in ocrPage.lines {
+                        for word in line.words {
+                            let normWord = normalizeOCR(word.text)
+                            if normWord == normQuery || (normQuery.count >= 4 && normWord.contains(normQuery)) {
+                                if matches.count >= maxMatches {
+                                    truncated = true
+                                    break
+                                }
+                                let rect = word.rect
+                                let nearestRow = rows.min { abs($0.unionRect.midY - rect.midY) < abs($1.unionRect.midY - rect.midY) }
+                                matches.append([
+                                    "page": page,
+                                    "source": "ocr_fuzzy",
+                                    "fuzzy_match": true,
+                                    "ocr_text": word.text,
+                                    "bbox": roundedBox(rect),
+                                    "row": nearestRow?.label ?? "",
+                                    "row_text": String((nearestRow?.formatted(includeCoords: false) ?? "").prefix(220))
+                                ])
+                            }
+                        }
+                    }
+                }
             }
         }
 

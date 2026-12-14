@@ -243,3 +243,118 @@ def test_merge_documents_blocked_without_allow_user_paths(text_pdf, blank_pdf, t
             "type": "merge_documents", "files": [str(blank_pdf)],
         }])
     assert error.value.code == "invalid_path"
+
+
+def test_replace_text_bbox_ocr_garbled_and_sidecar_refresh(tmp_path):
+    import pymupdf
+    from operations import execute_operation
+
+    pdf_path = tmp_path / "scanned.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    # Draw a white-ish image so the page has no native text and behaves like a scanned page.
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 595, 842), False)
+    pix.clear_with(255)
+    page.insert_image(page.rect, pixmap=pix)
+    doc.save(pdf_path)
+    doc.close()
+
+    sidecar = {
+        1: [
+            {
+                "text": "945,76",
+                "rect": [300.0, 200.0, 340.0, 212.0],
+                "confidence": 0.9,
+                "words": [{"text": "945,76", "rect": [300.0, 200.0, 340.0, 212.0], "confidence": 0.9}],
+            },
+            {
+                "text": "13,135.59",
+                "rect": [300.0, 240.0, 355.0, 252.0],
+                "confidence": 0.95,
+                "words": [{"text": "13,135.59", "rect": [300.0, 240.0, 355.0, 252.0], "confidence": 0.95}],
+            },
+            {
+                "text": "13,135.59",
+                "rect": [300.0, 270.0, 355.0, 282.0],
+                "confidence": 0.95,
+                "words": [{"text": "13,135.59", "rect": [300.0, 270.0, 355.0, 282.0], "confidence": 0.95}],
+            },
+        ]
+    }
+    doc = pymupdf.open(pdf_path)
+    ctx = {"ocr_sidecar": sidecar, "ocr_language": "eng"}
+
+    res1 = execute_operation(
+        doc,
+        {
+            "id": "op-1",
+            "type": "replace_text",
+            "page": 1,
+            "target_text": "945.76",
+            "replacement_text": "1,125.76",
+            "bbox": [300.0, 200.0, 340.0, 212.0],
+            "align": 2,
+        },
+        ctx,
+    )
+    assert res1["status"] == "ok"
+    assert res1["details"]["pages"][0]["replaced"] == 1
+
+    # Sequential replace_text on the first 13,135.59 updates the in-memory sidecar so the next op hits only the second row.
+    res2 = execute_operation(
+        doc,
+        {
+            "id": "op-2",
+            "type": "replace_text",
+            "page": 1,
+            "target_text": "13,135.59",
+            "replacement_text": "15,135.59",
+            "bbox": [300.0, 240.0, 355.0, 252.0],
+            "align": 2,
+        },
+        ctx,
+    )
+    assert res2["status"] == "ok"
+    res3 = execute_operation(
+        doc,
+        {
+            "id": "op-3",
+            "type": "replace_text",
+            "page": 1,
+            "target_text": "13,135.59",
+            "replacement_text": "16,143.89",
+            "align": 2,
+        },
+        ctx,
+    )
+    assert res3["status"] == "ok"
+    assert res3["details"]["pages"][0]["replaced"] == 1
+    page_text = doc[0].get_text("text")
+    assert "1,125.76" in page_text
+    assert "15,135.59" in page_text
+    assert "16,143.89" in page_text
+    doc.close()
+
+
+def test_add_text_autofits_small_table_cell(tmp_path):
+    import pymupdf
+    from operations import execute_operation
+
+    doc = pymupdf.open()
+    doc.new_page(width=595, height=842)
+    res = execute_operation(
+        doc,
+        {
+            "id": "op-add",
+            "type": "add_text",
+            "page": 1,
+            "text": "2,280.51",
+            "bbox": [309.0, 302.0, 343.0, 313.0],
+            "align": 2,
+        },
+        {},
+    )
+    assert res["status"] == "ok"
+    assert res["details"]["overflows"] == 0
+    assert "2,280.51" in doc[0].get_text("text")
+    doc.close()

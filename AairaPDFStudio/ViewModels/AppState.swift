@@ -199,6 +199,7 @@ final class AppState: ObservableObject {
     }
 
     func startGeneratePlan() { launchTrackedWork { await self.generatePlan() } }
+    func startFixExecutionIssuesWithAI() { launchTrackedWork { await self.fixExecutionIssuesWithAI() } }
     func startApplyPlan() { launchTrackedWork { await self.applyPlan() } }
     func startOCR(pages: [Int]? = nil, forceRefresh: Bool = false) {
         launchTrackedWork { await self.runOCR(pages: pages, forceRefresh: forceRefresh) }
@@ -652,11 +653,45 @@ final class AppState: ObservableObject {
     // MARK: - Planning & analysis
 
     func generatePlan() async {
+        await runPlanGeneration(promptInstruction: instruction, displayInstruction: instruction)
+    }
+
+    func fixExecutionIssuesWithAI() async {
+        guard let result = executionResult else { return }
+        let report = validationReport ?? result.verification
+        var problems: [String] = []
+        for op in result.operations where op.isWarning || op.status == "error" {
+            problems.append("- Operation [\(op.id ?? op.type ?? "op")] (\(op.type ?? "")): \(op.message ?? op.status ?? "warning")")
+        }
+        if let report {
+            for check in report.failures {
+                problems.append("- Validation failed (\(check.name)): \(check.detail)")
+            }
+            for check in report.warnings {
+                problems.append("- Validation warning (\(check.name)): \(check.detail)")
+            }
+        }
+        guard !problems.isEmpty else { return }
+
+        let baseInstruction = (lastPlanInstruction.isEmpty ? instruction : lastPlanInstruction)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let repairPrompt = """
+        \(baseInstruction)
+
+        IMPORTANT — The previous plan ran against the PDF and produced these execution/validation issues that MUST be fixed:
+        \(problems.joined(separator: "\n"))
+
+        Inspect the failing pages with `read_page` / `search_document`, use `replace_text` with exact cell `bbox` (avoid guessing `add_text` boxes), and generate a corrected complete plan.
+        """
+        await runPlanGeneration(promptInstruction: repairPrompt, displayInstruction: "Fix validation issues: \(baseInstruction)")
+    }
+
+    private func runPlanGeneration(promptInstruction: String, displayInstruction: String) async {
         guard let info = documentInfo, let url = documentURL else {
             present(error: EngineFailure(code: "no_document", message: "Import a PDF first.", details: nil))
             return
         }
-        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = promptInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             present(error: EngineFailure(code: "no_instruction",
                                          message: "Describe the change you want, for example: remove the text “DRAFT”.",
@@ -695,6 +730,7 @@ final class AppState: ObservableObject {
                 ocrAvailable: true,
                 sourceURL: url,
                 pythonExecutable: effectivePython,
+                ocrLanguage: Self.tesseractLanguage(from: settings.ocrLanguages),
                 attachAllScannedImages: attachPageImages,
                 maxImageMegapixels: settings.maxImageMegapixels,
                 contextLength: reportedContextLength(for: settings.ai.reasoningModel),
@@ -726,7 +762,7 @@ final class AppState: ObservableObject {
             plan = proposed
             planIssues = mergedIssues
             enabledOperationIDs = Set(proposed.operations.map(\.id))
-            lastPlanInstruction = trimmed
+            lastPlanInstruction = displayInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
             lastPlanUsedCalcTool = outcome.usedDeterministicCalculation
             selectedOperationID = nil
             planSource = outcome.rawResponse

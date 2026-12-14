@@ -82,6 +82,8 @@ enum ModificationPlanValidator {
                                                         ocr: ocr))
         }
 
+        issues.append(contentsOf: detectCollidingReplacements(plan: plan, document: document, ocr: ocr))
+
         if plan.operations.contains(where: { $0.type == "remove_text" || $0.type == "redact_region" || $0.type == "delete_pages" }) {
             issues.append(.init(
                 severity: .info,
@@ -432,6 +434,7 @@ enum ModificationPlanValidator {
             if !target.isEmpty {
                 issues.append(contentsOf: checkTextMatches(target: target,
                                                            matchMode: operation.match ?? "exact",
+                                                           bbox: operation.bbox,
                                                            pages: pages,
                                                            document: document,
                                                            ocr: ocr,
@@ -485,14 +488,105 @@ enum ModificationPlanValidator {
         return issues
     }
 
+    private static func detectCollidingReplacements(plan: ModificationPlan,
+                                                    document: PDFDocumentInfo,
+                                                    ocr: [Int: OCRPageResult]) -> [PlanIssue] {
+        struct Entry {
+            let opID: String
+            let replacement: String
+            let hasBBox: Bool
+        }
+        var byPageAndTarget: [String: [Entry]] = [:]
+        var keyMeta: [String: (page: Int, target: String)] = [:]
+
+        for op in plan.operations where op.type == "replace_text" {
+            let target = op.targetText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !target.isEmpty else { continue }
+            let hasBBox = (op.bbox?.count == 4)
+            let replacement = op.replacementText ?? ""
+            for page in targetPages(op, pageCount: document.pageCount) {
+                let key = "\(page)::\(target.lowercased())"
+                keyMeta[key] = (page, target)
+                byPageAndTarget[key, default: []].append(
+                    Entry(opID: op.id, replacement: replacement, hasBBox: hasBBox)
+                )
+            }
+        }
+
+        var issues: [PlanIssue] = []
+        for (key, entries) in byPageAndTarget where entries.count > 1 {
+            let distinctReplacements = Set(entries.map(\.replacement))
+            let unboxed = entries.filter { !$0.hasBBox }
+            guard distinctReplacements.count > 1, !unboxed.isEmpty, let meta = keyMeta[key] else { continue }
+
+            var candidateHint = ""
+            if let ocrPage = ocr[meta.page] {
+                let rects = PlanHighlightResolver.matchRects(target: meta.target, in: ocrPage, mode: "exact", preferSpan: true)
+                let rows = PromptLibrary.groupOCRLinesIntoRows(ocrPage.lines, page: meta.page)
+                if !rects.isEmpty {
+                    let formatted = rects.prefix(6).map { rect in
+                        let box = "[\(Int(rect.minX.rounded())),\(Int(rect.minY.rounded())),\(Int(rect.maxX.rounded())),\(Int(rect.maxY.rounded()))]"
+                        let rowLabel = rows.min { abs($0.unionRect.midY - rect.midY) < abs($1.unionRect.midY - rect.midY) }?.label ?? ""
+                        return rowLabel.isEmpty ? box : "\(box) (\(rowLabel))"
+                    }.joined(separator: ", ")
+                    candidateHint = " Candidate bboxes on page \(meta.page): \(formatted)."
+                }
+            }
+            for entry in unboxed {
+                issues.append(.init(
+                    severity: .error,
+                    message: "Multiple replace_text operations target “\(meta.target)” on page \(meta.page) with different replacements, so bbox is required to avoid overwriting.\(candidateHint)",
+                    operationID: entry.opID
+                ))
+            }
+        }
+        return issues
+    }
+
     private static func checkTextMatches(target: String,
                                          matchMode: String,
+                                         bbox: [Double]? = nil,
                                          pages: [Int],
                                          document: PDFDocumentInfo,
                                          ocr: [Int: OCRPageResult],
                                          isAllPages: Bool,
                                          operationID: String) -> [PlanIssue] {
         guard !pages.isEmpty else { return [] }
+        if let bbox, bbox.count == 4 {
+            let clip = CGRect(x: bbox[0], y: bbox[1], width: max(1, bbox[2] - bbox[0]), height: max(1, bbox[3] - bbox[1]))
+                .insetBy(dx: -4, dy: -4)
+            var scopedHits = 0
+            var hasOCRWordsInBox = false
+            for pageNumber in pages {
+                if let ocrPage = ocr[pageNumber] {
+                    let rects = PlanHighlightResolver.matchRects(target: target, in: ocrPage, mode: matchMode, preferSpan: true)
+                    scopedHits += rects.filter { $0.intersects(clip) }.count
+                    if ocrPage.lines.contains(where: { $0.rect.intersects(clip) }) {
+                        hasOCRWordsInBox = true
+                    }
+                }
+            }
+            if scopedHits > 1 && !isAllPages {
+                return [.init(
+                    severity: .warning,
+                    message: "Target text “\(target)” matched \(scopedHits) occurrences inside the specified bbox.",
+                    operationID: operationID
+                )]
+            }
+            if scopedHits == 0 && !hasOCRWordsInBox {
+                // Only check native text if no OCR box was present.
+                let hasNative = pages.contains { countOccurrences(of: target, in: document.text(forPage: $0), mode: matchMode) > 0 }
+                if !hasNative {
+                    return [.init(
+                        severity: .warning,
+                        message: "Target text “\(target)” was not found inside the specified bbox on the selected page(s).",
+                        operationID: operationID
+                    )]
+                }
+            }
+            return []
+        }
+
         var inspectedCount = 0
         var totalHits = 0
         var matchedPages: [Int] = []
