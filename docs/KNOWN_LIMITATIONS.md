@@ -68,10 +68,10 @@ limits you should know before relying on it.
 
 ## Signatures and official documents
 
-- Cryptographic signatures are detected and require explicit confirmation in the
-  app before any mutating operation runs. Existing signatures and stamps are
-  never copied to modified output, and validation flags mutations made to
-  originally signed files.
+- Cryptographic signatures are detected and shown only as read-only inspection
+  metadata (no plan warnings, apply-time confirmation prompts, or post-edit
+  validation warnings). Existing signatures and stamps are never copied to
+  modified output.
 - The app does not provide fresh digital signatures. Materially changed official
   documents should be re-authorised through the proper process; the tool produces
   transparent drafts, not signed originals.

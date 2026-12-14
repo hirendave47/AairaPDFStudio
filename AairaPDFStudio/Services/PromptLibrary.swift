@@ -15,7 +15,7 @@ enum PromptLibrary {
         """
         You are a careful local PDF analyst. Summarize the document structure, document type, \
         key dates/entities/totals visible in the provided text or OCR, any potential issues \
-        (scanned pages, low-confidence OCR, missing text layers, digital signatures, mixed page sizes), \
+        (scanned pages, low-confidence OCR, missing text layers, mixed page sizes), \
         and never fabricate numbers or claim edits were already performed.
         """
     }
@@ -64,9 +64,6 @@ enum PromptLibrary {
         lines.append(summary)
         if let title = document.metadata["title"], !title.isEmpty {
             lines.append("Embedded title: \(title)")
-        }
-        if document.signatures.hasSignatureFields || document.signatures.signed {
-            lines.append("Signature status: \(document.signatures.summary)")
         }
         lines.append("")
         lines.append("PAGE INVENTORY:")

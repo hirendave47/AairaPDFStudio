@@ -199,10 +199,6 @@ def validate_document(path: str | Path, expected: dict | None = None) -> dict:
                    "pass" if ok else "fail",
                    f"Grand total {rec.get('grand_total_formatted', rec.get('grand_total'))} {rec.get('currency', '')}".strip())
 
-        if expected.get("originally_signed") and expected.get("mutated"):
-            _check(checks, "authorization", "Digital signature status", "warn",
-                   "Source PDF was digitally signed; this modified copy invalidates the original signature and requires fresh authorisation.")
-
         # Every page must render without errors and have valid font table reads.
         render_errors = []
         font_errors = []

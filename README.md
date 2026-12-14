@@ -38,7 +38,7 @@ prompt injection inside a PDF.
   per-word and per-line bounding boxes, confidence scores, and SHA-256 caching).
 - Read-only **Analyze** action alongside structured modification planning with
   pre-execution review, optional local vision-model fallback for low-confidence
-  scanned pages, and confirmation prompts for signed or low-confidence PDFs.
+  scanned pages, and confirmation prompts for low-confidence scanned PDFs.
 - Four workspace viewer modes: **Original**, **Modified**, **Compare**
   (synchronized side-by-side), and **Diff** (blended crimson overlay images with
   changed-pixel percentages, connected diff regions, and optional SSIM).
@@ -116,7 +116,7 @@ Open the app, then in **Settings → AI**:
    numbers at the bottom centre.”*
 4. **Generate Plan** — review every proposed operation, its page, target, and
    validation badges.
-5. **Apply Approved Changes** — confirm any signature or low-confidence warning;
+5. **Apply Approved Changes** — confirm any low-confidence OCR warning;
    the engine executes and runs verification.
 6. Switch across **Original**, **Modified**, **Compare**, and **Diff**, inspect
    or save any side outputs, and then **Save As / Export** once validation
@@ -206,13 +206,14 @@ for signed or financial documents.
 - No shell strings are ever built. Tools run with argument arrays, absolute
   paths, bounded concurrency, timeouts, and cancellation.
 - The engine refuses relative paths, `/`, the home directory, job-directory
-  escapes, and overwriting the source PDF, and blocks mutating operations on
-  permission-restricted encrypted PDFs.
+  escapes, overwriting the source PDF, and opening password-encrypted PDFs
+  (permission-restricted flags without a user password are treated as advisory).
 - Model output is treated as untrusted data: unknown operations, unknown keys,
   out-of-range pages, invalid rectangles, unauthorized file paths, and invalid
   parameters are rejected.
-- Documents containing cryptographic signatures are flagged and require explicit
-  confirmation before applying mutating plans.
+- Cryptographic signature status is shown as read-only inspection metadata
+  without warning banners or apply-time confirmation prompts; modifying a file
+  still writes to a separate copy without altering the original PDF.
 - Diagnostic logs redact bearer tokens, API keys, home-directory usernames, and
   document text fields by default.
 

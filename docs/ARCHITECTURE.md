@@ -36,7 +36,7 @@ SwiftUI UI  ──►  AppState (orchestration + tracked cancellation + multi-do
 | `Services/OMLXClient.swift` | `GET /v1/models`, `POST /v1/chat/completions`, streaming, multimodal JPEG messages, global FIFO cancellation-safe `InferenceGate` actor, thinking-mode toggle with automatic retry fallback, and JSON recovery from `reasoning_content` |
 | `Services/AIPlanner.swift` | Builds context-budgeted prompt, attaches up to 2 low-confidence scanned pages (120 DPI JPEG) when a local vision model is configured (with fallback to the text model), extracts/decodes JSON, validates, retries once with findings, and implements read-only `analyzeDocument` |
 | `Services/PromptLibrary.swift` | Loads `Resources/Prompts/*.txt`, computes character budget from context length and `maxTokens`, and prioritizes pages matching query tokens or explicit page references across the document |
-| `Services/ModificationPlanValidator.swift` | Rejects unknown operations, unknown keys, malformed/out-of-range pages, deleting all pages, invalid rectangles/margins/opacity/regex/parameters, unauthorized `merge_documents` paths, and mutating ops on permission-restricted PDFs; warns on unresolved or ambiguous targets, signatures, and low-confidence OCR |
+| `Services/ModificationPlanValidator.swift` | Rejects unknown operations, unknown keys, malformed/out-of-range pages, deleting all pages, invalid rectangles/margins/opacity/regex/parameters, and unauthorized `merge_documents` paths; warns on unresolved or ambiguous targets and low-confidence OCR |
 | `Services/PlanExecutionService.swift` | Sends the approved plan and safety limits to the engine, re-verifies that the source PDF SHA-256 is unchanged post-execution, runs visual comparison with overlay previews, and writes full `report.json` output |
 | `Services/PythonBridge.swift` | JSON-over-stdio transport using `~/Library/Application Support/AairaPDFStudio/python-env` by default (with automatic fallback to legacy `~/Library/Application Support/AIPDFEditor/python-env` and optional user override) |
 | `Services/ProcessRunner.swift` | Safe `Process` execution: argument arrays, Homebrew `PATH`, cancellation-safe bounded concurrency (`1...8`), timeout handling with thread-safe exit synchronization |
@@ -51,8 +51,8 @@ UI is three columns: `DocumentSidebar` (open documents switcher, Merge action,
 pages, metadata, applied edit steps, retry inspection, memory readout),
 `PDFWorkspaceView`/`PDFViewer` (PDFKit via `NSViewRepresentable` with `NSCache`
 thumbnails and **Original / Modified / Compare / Diff** modes), and
-`AIEditorPanel` (instruction, **Analyze** output, plan review, signature /
-low-confidence confirmation alert, validation status with re-validate link,
+`AIEditorPanel` (instruction, **Analyze** output, plan review, low-confidence
+OCR confirmation alert, validation status with re-validate link,
 side outputs, progress, and logs). Settings is a separate scene exposing AI,
 streaming, custom Python virtual environment, OCR engine and preprocessing,
 compression mode (`lossless` / `balanced`), working directory, safety limits,
@@ -72,20 +72,20 @@ The base URL is restricted to loopback/`.local` hosts while
 
 | File | Responsibility |
 | --- | --- |
-| `main.py` | stdio protocol, `[PROGRESS]` emission, permission/path/disk-space enforcement, `validate_plan` preflight, and command dispatch: `doctor`, `catalog`, `inspect`, `validate_plan`, `extract_text`, `extract_tables`, `ocr`, `locate`, `execute`, `validate`, `compare`, `render`, `calc` |
+| `main.py` | stdio protocol, `[PROGRESS]` emission, password-lock/path/disk-space enforcement, `validate_plan` preflight, and command dispatch: `doctor`, `catalog`, `inspect`, `validate_plan`, `extract_text`, `extract_tables`, `ocr`, `locate`, `execute`, `validate`, `compare`, `render`, `calc` |
 | `schemas.py` | Strict plan validation for all 25 allowed operation types and their allowed keys using Pydantic v2 with `jsonschema` and stdlib fallback |
 | `common.py` | Tool discovery, `run_tool` (argv only), stricter page-spec and color parsing, `sanitize_path` (with optional `allowed_roots`), disk-space and PDF size/page/pixel limits, log sanitization, `[PROGRESS]` emission, SHA-256 |
 | `inspect_pdf.py` | Single-pass page classification, orientation, boxes, fonts, images, annotations, links, forms, TOC, permissions, signatures, per-page damage isolation (`damaged` / `corrupted_pdf`), optional `pikepdf` cross-check, and secondary verification (`pdfinfo`, `qpdf --check`, `pdffonts`) |
 | `ocr_engine.py` | DPI/megapixel-guarded PNG rendering, optional image preprocessing, Tesseract TSV → lines/words with PDF-point rectangles, native-then-OCR `locate_text` with strict `exact` word-span matching |
 | `operations.py` | Registry of 25 explicit operations (including `redact_region`, `extract_text`, `extract_tables`, `run_ocr`, `convert_amount_to_words`, and `generate_corrected_draft`), Base-14 bold/italic font selection, editable-by-default `fill_form` (flatten opt-in), `lossless` vs `balanced` `compress`, job-bounded side outputs, and gated `merge_documents` path checks |
-| `validate_pdf.py` | QPDF `--check`, `pdfinfo` exit/page-count verification, font table readability, per-page sizes, absent/present text (native or OCR with language support), cumulative rotations, unchanged-page text hashes, calculation reconciliations, signature-mutation warnings, render check, counts, duration, and original SHA-256 |
+| `validate_pdf.py` | QPDF `--check`, `pdfinfo` exit/page-count verification, font table readability, per-page sizes, absent/present text (native or OCR with language support), cumulative rotations, unchanged-page text hashes, calculation reconciliations, render check, counts, duration, and original SHA-256 |
 | `compare_pdf.py` | Rasterised pixel diff, connected-tile diff regions (up to 32 per page), pixel dimensions, blended crimson `diff-page-XXX.png` overlays, and optional `scikit-image` SSIM (`ssim_available`, `min_ssim`) |
 | `calculations.py` | `Decimal` money math, penny-drift-free CGST/SGST splits, VAT mode, deferred total rounding and selectable rounding modes (`half_up`, `half_even`, `down`), `tax_by_rate`, `page_subtotals`, `expected_total` reconciliation, Indian/international grouping, and amount-in-words (including singular `"paisa"`) |
 
 The engine has no network code. It accepts only absolute paths, refuses `/`, the
-home directory, job-directory escapes, and overwriting the source PDF, blocks
-mutating operations on encrypted PDFs without modify permission, and never
-evaluates strings as code.
+home directory, job-directory escapes, overwriting the source PDF, and opening
+password-encrypted PDFs (permission-restricted encryption flags without a user
+password are advisory), and never evaluates strings as code.
 
 ## Request/response protocol
 

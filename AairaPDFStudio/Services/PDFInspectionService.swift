@@ -98,9 +98,6 @@ actor PDFInspectionService {
         if resolvedInfo.pageCount != pdf.pageCount {
             warnings.append("PDFKit reports \(pdf.pageCount) pages but the engine reports \(resolvedInfo.pageCount).")
         }
-        if resolvedInfo.signatures.signed || resolvedInfo.signatures.hasSignatureFields {
-            warnings.append("This document contains digital signature fields. Modifying it will invalidate existing signatures.")
-        }
         if resolvedInfo.encrypted {
             warnings.append("This document uses PDF encryption metadata; verify permissions before saving changes.")
         }

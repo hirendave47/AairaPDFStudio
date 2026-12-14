@@ -22,7 +22,7 @@ from common import (EngineError, MAX_PAGE_COUNT_DEFAULT, MAX_PDF_BYTES_DEFAULT,
                     check_disk_space, emit_progress, find_tool, log, resolve_pages,
                     sanitize_path, sha256_file, validate_pdf_size, write_json_response)
 from compare_pdf import compare_documents, render_pages
-from inspect_pdf import _signature_info, inspect_document, text_pages
+from inspect_pdf import inspect_document, text_pages
 from ocr_engine import locate_text, ocr_available, ocr_page_text
 from operations import OPERATIONS, catalog, execute_operation
 from schemas import validate_plan_payload
@@ -124,7 +124,6 @@ def _execute(request: dict) -> dict:
             allow_paths=allow_user_paths,
         )
 
-        originally_signed = bool(_signature_info(doc, str(source)).get("signed"))
         original_sizes = {
             str(i + 1): (round(doc[i].rect.width, 2), round(doc[i].rect.height, 2))
             for i in range(doc.page_count)
@@ -259,8 +258,6 @@ def _execute(request: dict) -> dict:
         ],
         "rotations": {} if structural_page_change else rotations,
         "reconciliations": reconciliations,
-        "originally_signed": originally_signed,
-        "mutated": bool(context.get("mutated")),
     }
     if not structural_page_change:
         expected_validation["page_sizes"] = {

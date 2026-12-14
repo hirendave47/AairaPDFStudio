@@ -203,9 +203,6 @@ final class AppState: ObservableObject {
         }
         let hasMutating = active.operations.contains { OperationCatalog.definition(for: $0.type)?.mutating == true }
         var reasons: [String] = []
-        if hasMutating && info.signatures.signed {
-            reasons.append("This PDF is digitally signed. Applying edits will invalidate the signature and require fresh authorisation.")
-        }
         let lowConfidence = active.operations
             .flatMap { ModificationPlanValidator.targetPages($0, pageCount: info.pageCount) }
             .filter { page in

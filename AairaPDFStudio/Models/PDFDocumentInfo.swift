@@ -170,10 +170,6 @@ struct PDFDocumentInfo: Codable, Identifiable, Hashable, Sendable {
         !hasTextLayer || pages.contains { $0.classification == "scanned" }
     }
 
-    var modificationRestricted: Bool {
-        permissions.encrypted && permissions.canModify == false
-    }
-
     func text(forPage number: Int) -> String {
         pageTexts?[String(number)] ?? ""
     }

@@ -29,7 +29,7 @@ fi
 echo "Using Python: $PYTHON"
 (
     cd "$ROOT/Resources/Python"
-    "$PYTHON" -m pytest "${PYTEST_ARGS[@]}"
+    "$PYTHON" -m pytest ${PYTEST_ARGS[@]+"${PYTEST_ARGS[@]}"}
 )
 
 if [[ $RUN_SWIFT -eq 1 ]]; then
