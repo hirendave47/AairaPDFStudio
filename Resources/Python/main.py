@@ -194,7 +194,7 @@ def _execute(request: dict) -> dict:
                 target = (operation.get("target_text") or "").strip()
                 replacement = (operation.get("replacement_text") or "").strip()
                 target_pages = affected or operation.get("pages") or operation.get("page") or "all"
-                if target and target.lower() not in replacement.lower():
+                if target and not operation.get("bbox") and target.lower() not in replacement.lower():
                     absent_text.append({"text": target, "pages": target_pages})
                 if replacement and affected:
                     present_text.append({"text": replacement, "pages": affected})

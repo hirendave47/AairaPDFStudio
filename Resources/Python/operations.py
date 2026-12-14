@@ -294,13 +294,20 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
             precomputed_lines=precomputed,
             prefer_span=True,
         )
-        rects = _rect_list(found["rects"])
+        raw_rects = _rect_list(found["rects"])
+        bbox_filter = op.get("bbox")
+        if bbox_filter is not None and len(bbox_filter) == 4:
+            clip = pymupdf.Rect([float(v) for v in bbox_filter]) + (-4.0, -4.0, 4.0, 4.0)
+            rects = [r for r in raw_rects if r.intersects(clip)]
+        else:
+            rects = raw_rects
         if not rects:
-            warning = (
-                "Page has no text layer and no OCR data is available"
-                if (not has_native_text and not found.get("ocr_available", False))
-                else "Target text not found"
-            )
+            if raw_rects and bbox_filter is not None:
+                warning = "Target text found on page, but not inside the specified bbox"
+            elif not has_native_text and not found.get("ocr_available", False):
+                warning = "Page has no text layer and no OCR data is available"
+            else:
+                warning = "Target text not found"
             results.append({"page": number, "replaced": 0, "source": found["source"], "warning": warning})
             continue
 

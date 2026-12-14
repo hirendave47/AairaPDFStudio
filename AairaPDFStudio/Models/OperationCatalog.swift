@@ -62,9 +62,12 @@ enum OperationCatalog {
             verificationSummary: "Checks target text removed and replacement text present.",
             parameters: [
                 .init(name: "page", type: "pageSpec", required: true, description: "Page or pages"),
-                .init(name: "target_text", type: "string", required: true, description: "Existing text"),
+                .init(name: "target_text", type: "string", required: true, description: "Existing text verbatim"),
                 .init(name: "replacement_text", type: "string", required: true, description: "New text"),
                 .init(name: "match", type: "string", required: false, description: "exact, contains or regex"),
+                .init(name: "bbox", type: "rect", required: false, description: "Optional [x0,y0,x1,y1] region to target one specific occurrence"),
+                .init(name: "align", type: "int", required: false, description: "0=left, 1=center, 2=right, 3=justify"),
+                .init(name: "padding", type: "number", required: false, description: "Extra points around the match"),
                 .init(name: "font", type: "string", required: false, description: "helv, hebo, tiro, tibo, cour, cobo"),
                 .init(name: "font_size", type: "number", required: false, description: "Point size override"),
                 .init(name: "text_color", type: "string", required: false, description: "Text colour"),
@@ -264,14 +267,14 @@ enum OperationCatalog {
             ]),
         OperationDefinition(
             type: "recalculate_totals", title: "Recalculate totals",
-            summary: "Runs deterministic Decimal arithmetic with CGST/SGST, IGST or VAT.",
+            summary: "Runs deterministic Decimal arithmetic with CGST/SGST, IGST or VAT into a reconciliation JSON side output.",
             category: "Financial", mutating: false, requiresTextLayer: false,
             requiredDependencies: ["python"],
             supportedPDFTypes: ["text", "hybrid", "scanned"],
             verificationSummary: "Verifies subtotal + tax + round_off reconciles with grand_total.",
             parameters: [
                 .init(name: "calculation", type: "object", required: true,
-                      description: "items, tax_mode (cgst_sgst|igst|vat|none), rounding (line|total), rounding_mode")
+                      description: "{currency, tax_mode (cgst_sgst|igst|vat|none), rounding (line|total), rounding_mode (half_up|half_even|down), round_off (bool), round_to (number), items: [{description, quantity, unit_price, tax_rate, discount_amount?, discount_percent?, page?}]}")
             ]),
         OperationDefinition(
             type: "convert_amount_to_words", title: "Amount in words",
@@ -319,7 +322,7 @@ enum OperationCatalog {
             ]),
         OperationDefinition(
             type: "generate_corrected_draft", title: "Generate corrected draft",
-            summary: "Creates a clearly marked unsigned revision draft PDF without copying signatures.",
+            summary: "Creates a separate unsigned revision draft PDF (use ONLY when the user explicitly requests a new draft/summary PDF rather than editing pages in place).",
             category: "Financial", mutating: false, requiresTextLayer: false,
             requiredDependencies: ["reportlab"],
             supportedPDFTypes: ["text", "hybrid", "scanned"],
@@ -342,12 +345,49 @@ enum OperationCatalog {
 
     static var knownTypes: Set<String> { Set(definitions.map(\.type)) }
 
+    /// Filters the catalog advertised to the LLM so inapplicable operations (empty AcroForms,
+    /// text-only extractors on pure scans, or separate draft generation when not requested)
+    /// do not bloat context or distract selection.
+    static func relevantDefinitions(for document: PDFDocumentInfo?, instruction: String = "") -> [OperationDefinition] {
+        let base = definitions.filter { $0.type != "merge_documents" }
+        guard let document else { return base }
+        let lowered = instruction.lowercased()
+        let asks = { (pattern: String) -> Bool in
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+                return false
+            }
+            let range = NSRange(lowered.startIndex..<lowered.endIndex, in: lowered)
+            return regex.firstMatch(in: lowered, range: range) != nil
+        }
+
+        let isAllText = document.pages.allSatisfy(\.hasText) && !document.pages.isEmpty
+        let asksDraft = asks(#"\b(draft|revision\s+(pdf|draft|sheet|copy)|unsigned|summary\s+pdf|corrected\s+copy|separate\s+report)\b"#)
+        let asksExtract = asks(#"\b(extract|export\s+(text|table|json|csv)|tables?)\b"#)
+        let asksOCR = asks(#"\b(ocr|searchable)\b"#)
+        let asksForm = asks(#"\bform\b"#)
+
+        return base.filter { def in
+            switch def.type {
+            case "fill_form":
+                return !document.formFields.isEmpty || asksForm
+            case "extract_text", "extract_tables":
+                return document.hasTextLayer || asksExtract
+            case "run_ocr", "add_searchable_text":
+                return !isAllText || asksOCR
+            case "generate_corrected_draft":
+                return asksDraft
+            default:
+                return true
+            }
+        }
+    }
+
     /// Exact per-operation allowed snake_case keys mirroring `Resources/Python/schemas.py`.
     static let allowedFieldsByType: [String: Set<String>] = [
         "remove_text": ["id", "type", "page", "pages", "target_text", "match", "padding", "fill",
                         "pixel_redaction", "ocr_language", "requires_review", "rationale"],
         "replace_text": ["id", "type", "page", "pages", "target_text", "replacement_text", "match",
-                         "padding", "fill", "text_color", "font", "font_size", "align",
+                         "bbox", "padding", "fill", "text_color", "font", "font_size", "align",
                          "requires_review", "rationale"],
         "add_text": ["id", "type", "page", "pages", "text", "replacement_text", "bbox", "font",
                      "font_size", "color", "align", "requires_review", "rationale"],
@@ -391,11 +431,166 @@ enum OperationCatalog {
         allowedFieldsByType[type]
     }
 
-    /// Per-operation discriminated JSON schema advertised to oMLX for structured planning.
-    /// Restricting each branch to its allowed keys (excluding filesystem paths `output` and
-    /// `files`) with explicit `required` fields prevents structured-output decoders from
-    /// emitting unrelated catalog parameters or skipping mandatory keys like `target_text`.
-    static func planJSONSchema() -> [String: Any] {
+    private static var calculationObjectSchema: [String: Any] {
+        let itemSchema: [String: Any] = [
+            "type": "object",
+            "required": ["unit_price"],
+            "properties": [
+                "description": ["type": "string", "description": "Line item name or label."],
+                "quantity": ["type": "number", "description": "Quantity (default 1)."],
+                "unit_price": ["type": "number", "description": "Unit price / rate before tax (numeric, no commas)."],
+                "tax_rate": ["type": "number", "description": "Combined tax percentage, e.g. 18 for 9% CGST + 9% SGST."],
+                "discount_percent": ["type": "number"],
+                "discount_amount": ["type": "number"],
+                "page": ["type": "integer"]
+            ]
+        ]
+        return [
+            "type": "object",
+            "required": ["items"],
+            "description": "Deterministic line-item calculation payload.",
+            "properties": [
+                "items": ["type": "array", "items": itemSchema],
+                "tax_mode": ["type": "string", "enum": ["cgst_sgst", "igst", "vat", "none"]],
+                "rounding": ["type": "string", "enum": ["line", "total"]],
+                "rounding_mode": ["type": "string", "enum": ["half_up", "half_even", "down"]],
+                "round_off": ["type": "boolean", "description": "Round grand total to nearest round_to unit."],
+                "round_to": ["type": "number", "description": "Rounding increment when round_off is true (default 1)."],
+                "currency": ["type": "string", "description": "ISO currency code, e.g. INR, USD, EUR, GBP, AED."],
+                "system": ["type": "string", "enum": ["indian", "international"]],
+                "expected_total": ["anyOf": [["type": "number"], ["type": "string"]]]
+            ]
+        ]
+    }
+
+    /// OpenAI-compatible function tool definitions exposed to the local planning agent.
+    static func agentToolSchemas(includeVision: Bool, includeCalculation: Bool) -> [[String: Any]] {
+        var tools: [[String: Any]] = [
+            [
+                "type": "function",
+                "function": [
+                    "name": "read_page",
+                    "description": "Read the full, untruncated text and row-grouped OCR of a single 1-based PDF page. Set include_coords=true to print [x0,y0,x1,y1] top-left PDF-point boxes beside each cell.",
+                    "parameters": [
+                        "type": "object",
+                        "required": ["page"],
+                        "properties": [
+                            "page": ["type": "integer", "description": "1-based page number."],
+                            "include_coords": ["type": "boolean", "description": "Include [x0,y0,x1,y1] coordinates per OCR cell."]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "search_document",
+                    "description": "Find every exact, substring, or regex occurrence of text across one page or the entire document, returning surrounding row text and [x0,y0,x1,y1] top-left PDF-point boxes so duplicate occurrences (such as Rate vs Amount or identical prices on separate rows) can be targeted accurately with bbox.",
+                    "parameters": [
+                        "type": "object",
+                        "required": ["query"],
+                        "properties": [
+                            "query": ["type": "string", "description": "Text or regex pattern to locate."],
+                            "page": [
+                                "anyOf": [
+                                    ["type": "integer"],
+                                    ["type": "string"]
+                                ],
+                                "description": "1-based page number, range string like \"1-2\", or \"all\" (default \"all\")."
+                            ],
+                            "match": ["type": "string", "enum": ["exact", "contains", "regex"], "description": "Matching mode (default \"exact\")."]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        if includeVision {
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": "inspect_page_image",
+                    "description": "Render and inspect the visual image of a specific PDF page to verify table columns, alignment, handwriting, or layout.",
+                    "parameters": [
+                        "type": "object",
+                        "required": ["page"],
+                        "properties": [
+                            "page": ["type": "integer", "description": "1-based page number to view."]
+                        ]
+                    ]
+                ]
+            ])
+        }
+
+        if includeCalculation {
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": "calculate_totals",
+                    "description": "Run deterministic 28-digit Decimal arithmetic in Python for line items, CGST/SGST or IGST/VAT, discounts, round-off, grand total, formatted Indian/international strings, and amount-in-words. Always call this before emitting replacement_text for any calculated figure.",
+                    "parameters": calculationObjectSchema
+                ]
+            ])
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": "format_amount",
+                    "description": "Deterministically format a monetary value (Indian or international grouping) and convert it into words in Python (useful for tax-amount-in-words or standalone totals).",
+                    "parameters": [
+                        "type": "object",
+                        "required": ["amount"],
+                        "properties": [
+                            "amount": ["anyOf": [["type": "number"], ["type": "string"]], "description": "Monetary value."],
+                            "currency": ["type": "string", "description": "Currency code (default INR)."],
+                            "system": ["type": "string", "enum": ["indian", "international"], "description": "Numbering/grouping system."]
+                        ]
+                    ]
+                ]
+            ])
+        }
+
+        // Keep submit_plan parameters lightweight (flat object array) instead of a 24-branch anyOf union
+        // so local open-weight models emit clean function calls; AIPlanner validates immediately and
+        // feeds back exact field-level diagnostics on the tool channel if anything needs fixing.
+        tools.append([
+            "type": "function",
+            "function": [
+                "name": "submit_plan",
+                "description": "Validate and finalize the proposed PDF modification plan. Returns any validation errors so you can fix and re-submit.",
+                "parameters": [
+                    "type": "object",
+                    "required": ["summary", "operations"],
+                    "properties": [
+                        "document_type": ["type": "string", "description": "invoice, report, letter, form, or other."],
+                        "summary": ["type": "string", "description": "Concise one-sentence description of the plan."],
+                        "operations": [
+                            "type": "array",
+                            "minItems": 1,
+                            "description": "Ordered list of registered operation objects, each with id, type, and that operation's allowed parameters.",
+                            "items": [
+                                "type": "object",
+                                "required": ["id", "type"],
+                                "properties": [
+                                    "id": ["type": "string"],
+                                    "type": ["type": "string"]
+                                ],
+                                "additionalProperties": true
+                            ]
+                        ],
+                        "warnings": ["type": "array", "items": ["type": "string"], "description": "At most 3–4 short one-sentence genuine risks or ambiguities."],
+                        "limitations": ["type": "array", "items": ["type": "string"], "description": "Brief visual-fidelity or scope constraints."],
+                        "notes": ["type": "array", "items": ["type": "string"], "description": "Brief optional informational context."],
+                        "requires_review": ["type": "boolean"]
+                    ]
+                ]
+            ]
+        ])
+        return tools
+    }
+
+    /// Per-operation discriminated JSON schema used as a structured-output fallback for oMLX.
+    /// Calling with `document == nil` returns all non-merge branches mirroring the full registry.
+    static func planJSONSchema(for document: PDFDocumentInfo? = nil, instruction: String = "") -> [String: Any] {
         let pageSpecSchema: [String: Any] = [
             "anyOf": [
                 ["type": "integer"],
@@ -467,7 +662,7 @@ enum OperationCatalog {
             "ocr_language": ["type": "string", "description": "Tesseract 3-letter OCR language override."],
             "dpi": ["type": "integer", "description": "OCR raster DPI."],
             "preprocess": ["type": "object", "description": "Optional scan cleanup flags."],
-            "calculation": ["type": "object", "description": "Deterministic line-item calculation payload."],
+            "calculation": calculationObjectSchema,
             "items": ["type": "array", "items": ["type": "object"],
                       "description": "Line items for deterministic calculation."],
             "lines": ["type": "array", "items": ["type": "object"],
@@ -485,29 +680,28 @@ enum OperationCatalog {
             "rationale": ["type": "string", "description": "Optional brief explanation for this step."]
         ]
 
-        let operationBranches: [[String: Any]] = definitions
-            .filter { $0.type != "merge_documents" }
-            .map { definition in
-                let allowed = (allowedFieldsByType[definition.type] ?? ["id", "type"])
-                    .subtracting(["output", "files"])
-                var properties: [String: Any] = [
-                    "type": ["type": "string", "enum": [definition.type]]
-                ]
-                for key in allowed where key != "type" {
-                    if let schema = propertySchemas[key] {
-                        properties[key] = schema
-                    }
+        let selected = relevantDefinitions(for: document, instruction: instruction)
+        let operationBranches: [[String: Any]] = selected.map { definition in
+            let allowed = (allowedFieldsByType[definition.type] ?? ["id", "type"])
+                .subtracting(["output", "files"])
+            var properties: [String: Any] = [
+                "type": ["type": "string", "enum": [definition.type]]
+            ]
+            for key in allowed where key != "type" {
+                if let schema = propertySchemas[key] {
+                    properties[key] = schema
                 }
-                let required = ["id", "type"] + definition.requiredParameters.filter {
-                    $0 != "id" && $0 != "type" && properties[$0] != nil
-                }
-                return [
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": required,
-                    "properties": properties
-                ]
             }
+            let required = ["id", "type"] + definition.requiredParameters.filter {
+                $0 != "id" && $0 != "type" && properties[$0] != nil
+            }
+            return [
+                "type": "object",
+                "additionalProperties": false,
+                "required": required,
+                "properties": properties
+            ]
+        }
 
         return [
             "type": "object",
@@ -531,9 +725,8 @@ enum OperationCatalog {
         ]
     }
 
-    static func catalogPromptTable() -> String {
-        definitions
-            .filter { $0.type != "merge_documents" }
+    static func catalogPromptTable(for document: PDFDocumentInfo? = nil, instruction: String = "") -> String {
+        relevantDefinitions(for: document, instruction: instruction)
             .map { definition in
                 let params = definition.parameters.map { parameter in
                     "\(parameter.name)\(parameter.required ? "*" : ""):\(parameter.type)"

@@ -305,6 +305,8 @@ def calculate_document(payload: dict) -> dict:
     breakup = _tax_breakup(tax_total, tax_mode, rounding_mode)
     system = payload.get("system")
     use_indian = (system == "indian") if system else (currency == "INR")
+    fmt = (lambda v: format_indian(v, mode=rounding_mode)) if use_indian else (lambda v: format_international(v, mode=rounding_mode))
+    breakup_formatted = {k: fmt(v) for k, v in breakup.items()}
 
     result = {
         "currency": currency,
@@ -313,14 +315,19 @@ def calculate_document(payload: dict) -> dict:
         "rounding_mode": rounding_mode,
         "lines": lines,
         "subtotal": str(subtotal),
+        "subtotal_formatted": fmt(subtotal),
         "discount_total": str(discount_total),
+        "discount_total_formatted": fmt(discount_total),
         "tax_total": str(tax_total),
+        "tax_total_formatted": fmt(tax_total),
         "tax_breakup": breakup,
+        "tax_breakup_formatted": breakup_formatted,
+        "tax_in_words": amount_in_words(tax_total, currency, system=system, mode=rounding_mode),
         "tax_by_rate": tax_by_rate,
         "round_off": str(round_off),
+        "round_off_formatted": fmt(round_off),
         "grand_total": str(grand_total),
-        "grand_total_formatted": (format_indian(grand_total, mode=rounding_mode) if use_indian
-                                  else format_international(grand_total, mode=rounding_mode)),
+        "grand_total_formatted": fmt(grand_total),
         "amount_in_words": amount_in_words(grand_total, currency, system=system, mode=rounding_mode),
         "reconciles": _round(subtotal + tax_total + round_off, rounding_mode, 2) == grand_total,
     }

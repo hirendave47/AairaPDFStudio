@@ -156,6 +156,8 @@ actor OMLXClient {
 
     func chat(messages: [ChatMessage],
               jsonSchema: [String: Any]? = nil,
+              tools: [[String: Any]]? = nil,
+              toolChoice: Any? = nil,
               model: String? = nil,
               disableThinking: Bool = true) async throws -> ChatResult {
         guard let url = chatURL else {
@@ -184,8 +186,9 @@ actor OMLXClient {
         }
 
         let serializedMessages = messages.map { $0.toAPIDictionary() }
+        let hasTools = (tools?.isEmpty == false)
         var formats: [[String: Any]?] = [nil]
-        if let jsonSchema {
+        if let jsonSchema, !hasTools {
             formats = [
                 ["type": "json_schema",
                  "json_schema": ["name": "modification_plan", "strict": false, "schema": jsonSchema]],
@@ -208,7 +211,10 @@ actor OMLXClient {
                 if disableThinkingMode {
                     body["chat_template_kwargs"] = ["enable_thinking": false]
                 }
-                if let responseFormat {
+                if let tools, !tools.isEmpty {
+                    body["tools"] = tools
+                    body["tool_choice"] = toolChoice ?? "auto"
+                } else if let responseFormat {
                     body["response_format"] = responseFormat
                 }
                 let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
@@ -218,7 +224,7 @@ actor OMLXClient {
 
         let sessionRef = session
         let immutableBodies = preparedBodies
-        let wantsJSON = jsonSchema != nil
+        let wantsJSON = jsonSchema != nil && !hasTools
         return try await InferenceGate.shared.withPermit {
             var lastError: Error?
             var skipThinkingMode = false
@@ -241,15 +247,29 @@ actor OMLXClient {
                     let rawContent = (message?.textContent ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let strippedContent = JSONExtraction.stripReasoningTags(rawContent)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                     var content = strippedContent.isEmpty ? rawContent : strippedContent
-                    let needsReasoningSalvage = strippedContent.isEmpty
-                        || (wantsJSON && JSONExtraction.preferredJSONObject(in: strippedContent, requirePlanKey: false) == nil)
-                    if needsReasoningSalvage,
-                       let reasoning = message?.anyReasoning,
-                       let salvaged = JSONExtraction.preferredJSONObject(in: reasoning, requirePlanKey: false) {
-                        content = salvaged
+
+                    var parsedToolCalls = message?.normalizedToolCalls ?? []
+                    if parsedToolCalls.isEmpty && hasTools {
+                        let embedded = Self.extractEmbeddedToolCalls(from: strippedContent.isEmpty ? rawContent : strippedContent)
+                        if !embedded.isEmpty {
+                            parsedToolCalls = embedded
+                            content = Self.stripEmbeddedToolCallTags(from: content)
+                        }
                     }
-                    guard !content.isEmpty else {
+
+                    if parsedToolCalls.isEmpty {
+                        let needsReasoningSalvage = strippedContent.isEmpty
+                            || (wantsJSON && JSONExtraction.preferredJSONObject(in: strippedContent, requirePlanKey: false) == nil)
+                        if needsReasoningSalvage,
+                           let reasoning = message?.anyReasoning,
+                           let salvaged = JSONExtraction.preferredJSONObject(in: reasoning, requirePlanKey: false) {
+                            content = salvaged
+                        }
+                    }
+
+                    guard !content.isEmpty || !parsedToolCalls.isEmpty else {
                         let reasonDetail = choice?.finishReason.map { "finish_reason: \($0)" }
                         throw EngineFailure(code: "empty_completion",
                                             message: "The model returned an empty response.",
@@ -260,7 +280,9 @@ actor OMLXClient {
                                       usage: completion.usage,
                                       duration: Date().timeIntervalSince(start),
                                       usedStructuredOutput: entry.hasFormat,
-                                      finishReason: choice?.finishReason)
+                                      finishReason: choice?.finishReason,
+                                      toolCalls: parsedToolCalls,
+                                      reasoning: message?.anyReasoning)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -291,6 +313,58 @@ actor OMLXClient {
             throw lastError ?? EngineFailure(code: "request_failed",
                                              message: "The oMLX request failed.", details: nil)
         }
+    }
+
+    /// Parses `<tool_call>{ "name": ..., "arguments": ... }</tool_call>` blocks emitted inline
+    /// when a local OpenAI-compatible server returns raw Qwen-style tool call tags in `content`.
+    static func extractEmbeddedToolCalls(from text: String) -> [ToolCall] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>"#,
+            options: [.caseInsensitive]
+        ) else {
+            return []
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        var calls: [ToolCall] = []
+        for (idx, match) in regex.matches(in: text, range: range).enumerated() {
+            guard let innerRange = Range(match.range(at: 1), in: text) else { continue }
+            let rawJSON = String(text[innerRange])
+            guard let dict = JSONExtraction.parseJSONData(rawJSON)?.object as? [String: Any],
+                  let name = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else {
+                continue
+            }
+            let argsString: String
+            if let str = dict["arguments"] as? String {
+                argsString = str
+            } else if let obj = dict["arguments"],
+                      JSONSerialization.isValidJSONObject(obj),
+                      let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                      let encoded = String(data: data, encoding: .utf8) {
+                argsString = encoded
+            } else {
+                argsString = "{}"
+            }
+            let callID = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            calls.append(ToolCall(
+                id: (callID?.isEmpty == false ? callID! : "call_\(idx + 1)"),
+                name: name,
+                arguments: argsString
+            ))
+        }
+        return calls
+    }
+
+    private static func stripEmbeddedToolCallTags(from text: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<tool_call>[\s\S]*?</tool_call>"#,
+            options: [.caseInsensitive]
+        ) else {
+            return text
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Extracts the last balanced `{...}` object from free-form text (string- and escape-aware).
@@ -466,18 +540,61 @@ actor OMLXClient {
                 let text: String?
             }
 
+            struct RawToolCall: Decodable {
+                struct FunctionBody: Decodable {
+                    let name: String
+                    let arguments: String
+
+                    enum CodingKeys: String, CodingKey {
+                        case name, arguments
+                    }
+
+                    init(from decoder: Decoder) throws {
+                        let container = try decoder.container(keyedBy: CodingKeys.self)
+                        name = try container.decode(String.self, forKey: .name)
+                        if let str = try? container.decode(String.self, forKey: .arguments) {
+                            arguments = str
+                        } else if let value = try? container.decode(JSONValue.self, forKey: .arguments),
+                                  let data = try? JSONEncoder().encode(value),
+                                  let encoded = String(data: data, encoding: .utf8) {
+                            arguments = encoded
+                        } else {
+                            arguments = "{}"
+                        }
+                    }
+                }
+
+                let id: String?
+                let function: FunctionBody
+            }
+
             struct Message: Decodable {
                 let content: String?
                 let reasoningContent: String?
                 let reasoning: String?
+                let toolCalls: [RawToolCall]?
 
                 var anyReasoning: String? { reasoningContent ?? reasoning }
                 var textContent: String { content ?? "" }
+
+                var normalizedToolCalls: [ToolCall] {
+                    (toolCalls ?? []).enumerated().compactMap { index, raw in
+                        let name = raw.function.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !name.isEmpty else { return nil }
+                        let callID = raw.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return ToolCall(
+                            id: (callID?.isEmpty == false ? callID! : "call_\(index + 1)"),
+                            name: name,
+                            arguments: raw.function.arguments
+                        )
+                    }
+                }
 
                 enum CodingKeys: String, CodingKey {
                     case content
                     case reasoningContent = "reasoning_content"
                     case reasoning
+                    case toolCalls = "tool_calls"
                 }
 
                 init(from decoder: Decoder) throws {
@@ -504,6 +621,7 @@ actor OMLXClient {
                     }
                     reasoningContent = try? container.decode(String.self, forKey: .reasoningContent)
                     reasoning = (try? container.decode(String.self, forKey: .reasoning)) ?? partReasoning
+                    toolCalls = try? container.decode([RawToolCall].self, forKey: .toolCalls)
                 }
             }
             let message: Message
@@ -540,6 +658,15 @@ actor OMLXClient {
                 )
             }
             if http.statusCode == 400 || http.statusCode == 422 {
+                if lowered.contains("tool_choice") || lowered.contains("tool call")
+                    || lowered.contains("tool-call") || lowered.contains("tools")
+                    || lowered.contains("function call") {
+                    throw EngineFailure(
+                        code: "tools_unsupported",
+                        message: "This oMLX endpoint rejected tool calling (HTTP \(http.statusCode)).",
+                        details: detail
+                    )
+                }
                 if lowered.contains("response_format") || lowered.contains("json_schema")
                     || lowered.contains("structured") {
                     throw EngineFailure(

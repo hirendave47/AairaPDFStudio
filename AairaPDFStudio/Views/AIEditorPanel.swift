@@ -226,6 +226,15 @@ struct AIEditorPanel: View {
                 .menuStyle(.borderlessButton)
                 .accessibilityLabel("Vision model selector")
             }
+
+            if state.documentInfo?.hasImages == true,
+               !state.settings.ai.visionModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Toggle("Attach scanned page images", isOn: $state.attachPageImages)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Send up to 4 rendered page images up front alongside OCR text. Even when off, the agent can inspect individual pages on demand.")
+            }
         }
     }
 

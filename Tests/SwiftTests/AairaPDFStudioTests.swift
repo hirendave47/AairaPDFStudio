@@ -421,33 +421,17 @@ final class AairaPDFStudioTests: XCTestCase {
         }
     }
 
-    func testGeneratePlanRetriesWithoutResponseFormatOnDecodeFailure() async throws {
+    func testGeneratePlanRetriesWithPrunedSchemaOnDecodeFailure() async throws {
         var config = AIConfig()
         config.baseURLString = "http://127.0.0.1:8000/v1"
         config.reasoningModel = "demo-model"
 
         var hadResponseFormat: [Bool] = []
         MockURLProtocol.handler = { request in
-            let bodyData: Data
-            if let direct = request.httpBody {
-                bodyData = direct
-            } else if let stream = request.httpBodyStream {
-                stream.open()
-                defer { stream.close() }
-                var collected = Data()
-                var buffer = [UInt8](repeating: 0, count: 4096)
-                while stream.hasBytesAvailable {
-                    let count = stream.read(&buffer, maxLength: buffer.count)
-                    if count <= 0 { break }
-                    collected.append(buffer, count: count)
-                }
-                bodyData = collected
-            } else {
-                bodyData = Data()
-            }
-            let body = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let body = (try? JSONSerialization.jsonObject(with: Self.readRequestBody(request)) as? [String: Any]) ?? [:]
             XCTAssertNil(body["temperature"])
             XCTAssertNil(body["max_tokens"])
+            XCTAssertNil(body["chat_template_kwargs"])
             hadResponseFormat.append(body["response_format"] != nil)
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             let content = hadResponseFormat.count == 1
@@ -466,9 +450,10 @@ final class AairaPDFStudioTests: XCTestCase {
             instruction: #"Remove "DRAFT" on page 1"#,
             document: sampleDocument(),
             ocr: [:],
-            ocrAvailable: true
+            ocrAvailable: true,
+            enableAgentLoop: false
         )
-        XCTAssertEqual(hadResponseFormat, [true, false])
+        XCTAssertEqual(hadResponseFormat, [false, true])
         XCTAssertEqual(outcome.attempts, 2)
         XCTAssertEqual(outcome.plan.operations.first?.targetText, "DRAFT")
     }
@@ -664,7 +649,7 @@ final class AairaPDFStudioTests: XCTestCase {
             return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
         }
         let repaired = try await AIPlanner(client: OMLXClient(config: config, localOnly: true, session: mockSession()))
-            .generatePlan(instruction: prompt, document: scannedDoc, ocr: [1: sampleOCRPage()], ocrAvailable: true)
+            .generatePlan(instruction: prompt, document: scannedDoc, ocr: [1: sampleOCRPage()], ocrAvailable: true, enableAgentLoop: false)
         XCTAssertEqual(attempt, 2)
         XCTAssertEqual(repaired.plan.summary, "Repaired")
         XCTAssertTrue(repaired.plan.operations.contains { $0.type == "recalculate_totals" })
@@ -680,7 +665,7 @@ final class AairaPDFStudioTests: XCTestCase {
             return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
         }
         let keptInitial = try await AIPlanner(client: OMLXClient(config: config, localOnly: true, session: mockSession()))
-            .generatePlan(instruction: prompt, document: scannedDoc, ocr: [1: sampleOCRPage()], ocrAvailable: true)
+            .generatePlan(instruction: prompt, document: scannedDoc, ocr: [1: sampleOCRPage()], ocrAvailable: true, enableAgentLoop: false)
         XCTAssertEqual(fallbackAttempt, 2)
         XCTAssertEqual(keptInitial.plan.summary, "StillNoRecalc-1")
         XCTAssertTrue(keptInitial.issues.contains { $0.severity == .warning })
@@ -726,5 +711,232 @@ final class AairaPDFStudioTests: XCTestCase {
         let boxHit = try XCTUnwrap(highlights.first { $0.operationID == "op-box" })
         XCTAssertEqual(boxHit.rect, CGRect(x: 10, y: 20, width: 100, height: 30))
         XCTAssertEqual(boxHit.kind, .destructive)
+    }
+
+    private static func readRequestBody(_ request: URLRequest) -> Data {
+        if let direct = request.httpBody { return direct }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var collected = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            collected.append(buffer, count: count)
+        }
+        return collected
+    }
+
+    func testOMLXClientParsesNativeAndEmbeddedToolCallsAndMapsUnsupported() async throws {
+        var config = AIConfig()
+        config.baseURLString = "http://127.0.0.1:8000/v1"
+        config.reasoningModel = "demo-model"
+
+        MockURLProtocol.handler = { req in
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "model": "demo-model",
+                "choices": [[
+                    "message": [
+                        "content": NSNull(),
+                        "tool_calls": [
+                            ["id": "tc-1", "type": "function", "function": ["name": "read_page", "arguments": "{\"page\":1}"]],
+                            ["id": "tc-2", "type": "function", "function": ["name": "search_document", "arguments": ["query": "1,250.00"]]]
+                        ]
+                    ],
+                    "finish_reason": "tool_calls"
+                ]]
+            ])
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+        }
+        let nativeResult = try await OMLXClient(config: config, localOnly: true, session: mockSession()).chat(
+            messages: [.user("inspect")],
+            tools: OperationCatalog.agentToolSchemas(includeVision: false, includeCalculation: false),
+            disableThinking: false
+        )
+        XCTAssertEqual(nativeResult.toolCalls.count, 2)
+        XCTAssertEqual(nativeResult.toolCalls[0].name, "read_page")
+        XCTAssertEqual(nativeResult.toolCalls[0].parsedArguments()?["page"] as? Int, 1)
+        XCTAssertEqual(nativeResult.toolCalls[1].name, "search_document")
+        XCTAssertEqual(nativeResult.toolCalls[1].parsedArguments()?["query"] as? String, "1,250.00")
+
+        let embedded = OMLXClient.extractEmbeddedToolCalls(from: """
+            Thinking first.
+            <tool_call>{"name":"read_page","arguments":{"page":2,"include_coords":true}}</tool_call>
+            """)
+        XCTAssertEqual(embedded.count, 1)
+        XCTAssertEqual(embedded.first?.name, "read_page")
+        XCTAssertEqual(embedded.first?.parsedArguments()?["page"] as? Int, 2)
+
+        MockURLProtocol.handler = { req in
+            let payload = Data(#"{"error":{"message":"tools not supported for this model"}}"#.utf8)
+            return (HTTPURLResponse(url: req.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, payload)
+        }
+        do {
+            _ = try await OMLXClient(config: config, localOnly: true, session: mockSession()).chat(
+                messages: [.user("inspect")],
+                tools: OperationCatalog.agentToolSchemas(includeVision: false, includeCalculation: false),
+                disableThinking: false
+            )
+            XCTFail("Expected tools_unsupported error")
+        } catch let failure as EngineFailure {
+            XCTAssertEqual(failure.code, "tools_unsupported")
+        }
+    }
+
+    func testAgentLoopSearchesCalculatesValidatesAndSubmitsBBoxScopedPlan() async throws {
+        var config = AIConfig()
+        config.baseURLString = "http://127.0.0.1:8000/v1"
+        config.reasoningModel = "demo-model"
+
+        let scannedDoc = sampleDocument(pageCount: 1, scannedPages: [1], texts: [:])
+        let ocrPage = OCRPageResult(
+            page: 1,
+            lines: [
+                OCRLine(text: "Item A", rect: CGRect(x: 40, y: 120, width: 60, height: 14), confidence: 0.98,
+                        words: [OCRWord(text: "Item A", rect: CGRect(x: 40, y: 120, width: 60, height: 14), confidence: 0.98)]),
+                OCRLine(text: "1,250.00", rect: CGRect(x: 360, y: 120, width: 60, height: 14), confidence: 0.98,
+                        words: [OCRWord(text: "1,250.00", rect: CGRect(x: 360, y: 120, width: 60, height: 14), confidence: 0.98)]),
+                OCRLine(text: "1,250.00", rect: CGRect(x: 480, y: 120, width: 60, height: 14), confidence: 0.98,
+                        words: [OCRWord(text: "1,250.00", rect: CGRect(x: 480, y: 120, width: 60, height: 14), confidence: 0.98)])
+            ],
+            imageSize: CGSize(width: 595, height: 842),
+            duration: 0.2,
+            engine: "vision"
+        )
+
+        var step = 0
+        var sawTwoMatches = false
+        var sawCalcOutput = false
+        var sawRejection = false
+        MockURLProtocol.handler = { req in
+            step += 1
+            let body = (try? JSONSerialization.jsonObject(with: Self.readRequestBody(req)) as? [String: Any]) ?? [:]
+            XCTAssertNotNil(body["tools"])
+            XCTAssertNil(body["response_format"])
+            XCTAssertNil(body["chat_template_kwargs"])
+            let messages = (body["messages"] as? [[String: Any]]) ?? []
+            let lastToolContent = messages.last { ($0["role"] as? String) == "tool" }?["content"] as? String
+            let lastToolJSON = lastToolContent
+                .flatMap { $0.data(using: .utf8) }
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+
+            let toolCall: [String: Any]
+            switch step {
+            case 1:
+                toolCall = ["id": "c1", "type": "function", "function": ["name": "search_document", "arguments": #"{"query":"1,250.00","page":1}"#]]
+            case 2:
+                let matches = (lastToolJSON?["matches"] as? [[String: Any]]) ?? []
+                let firstBox = matches.first?["bbox"] as? [Double]
+                let secondBox = matches.last?["bbox"] as? [Double]
+                sawTwoMatches = (lastToolJSON?["count"] as? Int) == 2 && matches.count == 2 && firstBox != secondBox && (matches.first?["row"] as? String) == "P1-R01"
+                toolCall = ["id": "c2", "type": "function", "function": ["name": "calculate_totals", "arguments": #"{"tax_mode":"cgst_sgst","currency":"INR","items":[{"description":"Item A","quantity":1,"unit_price":1500,"tax_rate":18}]}"#]]
+            case 3:
+                sawCalcOutput = lastToolContent?.contains("1,770.00") == true
+                toolCall = ["id": "c3", "type": "function", "function": ["name": "submit_plan", "arguments": #"{"summary":"Missing target","operations":[{"id":"op-1","type":"replace_text","page":1,"replacement_text":"1,500.00"}]}"#]]
+            default:
+                sawRejection = (lastToolJSON?["accepted"] as? Bool) == false && !((lastToolJSON?["errors"] as? [String]) ?? []).isEmpty
+                toolCall = ["id": "c4", "type": "function", "function": ["name": "submit_plan", "arguments": #"{"summary":"Updated Item A rate","operations":[{"id":"op-1","type":"replace_text","page":1,"target_text":"1,250.00","replacement_text":"1,500.00","bbox":[360,120,420,134],"align":2}]}"#]]
+            }
+
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "model": "demo-model",
+                "choices": [["message": ["content": "", "tool_calls": [toolCall]], "finish_reason": "tool_calls"]]
+            ])
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+        }
+
+        let planner = AIPlanner(client: OMLXClient(config: config, localOnly: true, session: mockSession())) { _ in
+            .object([
+                "subtotal_formatted": .string("1,500.00"),
+                "tax_total_formatted": .string("270.00"),
+                "grand_total_formatted": .string("1,770.00")
+            ])
+        }
+        let outcome = try await planner.generatePlan(
+            instruction: "Change Item A rate from 1,250.00 to 1,500.00 and recalculate GST total",
+            document: scannedDoc,
+            ocr: [1: ocrPage],
+            ocrAvailable: true
+        )
+        XCTAssertTrue(sawTwoMatches)
+        XCTAssertTrue(sawCalcOutput)
+        XCTAssertTrue(sawRejection)
+        XCTAssertTrue(outcome.usedAgentLoop)
+        XCTAssertTrue(outcome.usedDeterministicCalculation)
+        XCTAssertEqual(outcome.toolSteps, 4)
+        XCTAssertEqual(outcome.issues.filter { $0.severity == .error }.count, 0)
+        XCTAssertFalse(outcome.issues.contains { $0.message.localizedCaseInsensitiveContains("recalculate_totals") })
+        XCTAssertEqual(outcome.plan.operations.first?.bbox, [360, 120, 420, 134])
+    }
+
+    func testAgentLoopFallsBackToPlainJSONSingleShotWhenToolsUnsupported() async throws {
+        var config = AIConfig()
+        config.baseURLString = "http://127.0.0.1:8000/v1"
+        config.reasoningModel = "demo-model"
+
+        var callCount = 0
+        var fallbackUsedPlainJSONAndThinking = false
+        MockURLProtocol.handler = { req in
+            callCount += 1
+            let body = (try? JSONSerialization.jsonObject(with: Self.readRequestBody(req)) as? [String: Any]) ?? [:]
+            if callCount == 1 {
+                let err = Data(#"{"error":{"message":"tools are not supported"}}"#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, err)
+            }
+            fallbackUsedPlainJSONAndThinking = body["tools"] == nil && body["response_format"] == nil && body["chat_template_kwargs"] == nil
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "model": "demo-model",
+                "choices": [["message": ["content": #"{"summary":"Removed","operations":[{"id":"op-1","type":"remove_text","pages":1,"target_text":"DRAFT"}]}"#], "finish_reason": "stop"]]
+            ])
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+        }
+
+        let outcome = try await AIPlanner(client: OMLXClient(config: config, localOnly: true, session: mockSession())).generatePlan(
+            instruction: #"Remove "DRAFT" on page 1"#,
+            document: sampleDocument(),
+            ocr: [:],
+            ocrAvailable: true
+        )
+        XCTAssertEqual(callCount, 2)
+        XCTAssertTrue(fallbackUsedPlainJSONAndThinking)
+        XCTAssertFalse(outcome.usedAgentLoop)
+        XCTAssertEqual(outcome.plan.operations.first?.targetText, "DRAFT")
+    }
+
+    func testCatalogPruningAndRowGroupedOCRContext() {
+        let scannedDoc = sampleDocument(pageCount: 1, scannedPages: [1], texts: [:])
+        let editTypes = Set(OperationCatalog.relevantDefinitions(for: scannedDoc, instruction: "Change price from 100 to 120").map(\.type))
+        XCTAssertFalse(editTypes.contains("fill_form"))
+        XCTAssertFalse(editTypes.contains("extract_text"))
+        XCTAssertFalse(editTypes.contains("extract_tables"))
+        XCTAssertFalse(editTypes.contains("generate_corrected_draft"))
+        XCTAssertTrue(editTypes.contains("replace_text"))
+
+        let draftTypes = Set(OperationCatalog.relevantDefinitions(for: scannedDoc, instruction: "Create an unsigned revision draft PDF").map(\.type))
+        XCTAssertTrue(draftTypes.contains("generate_corrected_draft"))
+
+        let replaceParams = Set((OperationCatalog.definitions.first { $0.type == "replace_text" }?.parameters ?? []).map(\.name))
+        XCTAssertTrue(replaceParams.isSuperset(of: ["bbox", "align", "padding"]))
+
+        let rows = PromptLibrary.groupOCRLinesIntoRows([
+            OCRLine(text: "1,250.00", rect: CGRect(x: 480, y: 120, width: 60, height: 14), confidence: 0.98, words: []),
+            OCRLine(text: "Item A", rect: CGRect(x: 40, y: 121, width: 60, height: 14), confidence: 0.98, words: []),
+            OCRLine(text: "1,000.00", rect: CGRect(x: 360, y: 119, width: 60, height: 14), confidence: 0.98, words: [])
+        ], page: 1)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].label, "P1-R01")
+        XCTAssertEqual(rows[0].formatted(), "[P1-R01] Item A | 1,000.00 | 1,250.00")
+
+        let longLines = (0..<120).map { idx in
+            OCRLine(text: "Line \(idx) description segment value 12,345.67", rect: CGRect(x: 40, y: Double(idx * 16), width: 420, height: 12), confidence: 0.98, words: [])
+        }
+        let longOCR = OCRPageResult(page: 1, lines: longLines, imageSize: CGSize(width: 595, height: 2200), duration: 0.4, engine: "vision")
+        let generous = PromptLibrary.documentContext(document: scannedDoc, ocr: [1: longOCR], characterBudget: 80_000)
+        XCTAssertGreaterThan(generous.count, 3_200)
+        XCTAssertTrue(generous.contains("Line 119"))
+
+        let tight = PromptLibrary.documentContext(document: scannedDoc, ocr: [1: longOCR], characterBudget: 900)
+        XCTAssertTrue(tight.contains("read_page"))
     }
 }

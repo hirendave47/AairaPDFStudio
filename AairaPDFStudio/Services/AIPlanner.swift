@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import PDFKit
 
@@ -10,14 +11,47 @@ struct PlanOutcome: Sendable {
     let issues: [PlanIssue]
     let attempts: Int
     let usedVisionModel: Bool
+    let toolSteps: Int
+    let usedDeterministicCalculation: Bool
+    let usedAgentLoop: Bool
+
+    init(plan: ModificationPlan,
+         rawResponse: String,
+         model: String,
+         duration: Double,
+         usage: ChatUsage?,
+         issues: [PlanIssue],
+         attempts: Int,
+         usedVisionModel: Bool,
+         toolSteps: Int = 0,
+         usedDeterministicCalculation: Bool = false,
+         usedAgentLoop: Bool = false) {
+        self.plan = plan
+        self.rawResponse = rawResponse
+        self.model = model
+        self.duration = duration
+        self.usage = usage
+        self.issues = issues
+        self.attempts = attempts
+        self.usedVisionModel = usedVisionModel
+        self.toolSteps = toolSteps
+        self.usedDeterministicCalculation = usedDeterministicCalculation
+        self.usedAgentLoop = usedAgentLoop
+    }
 }
 
-/// Orchestrates: prompt → oMLX → JSON extraction → decoding → validation.
+/// Orchestrates local agentic planning with native tool calling (inspect, search, optional vision,
+/// deterministic Python arithmetic, and validate-on-submit), falling back cleanly to thinking-enabled
+/// plain JSON planning (and only then pruned `json_schema`) when an endpoint rejects tool calling.
 actor AIPlanner {
-    private let client: OMLXClient
+    typealias CalculationRunner = @Sendable (_ args: [String: JSONValue]) async throws -> JSONValue
 
-    init(client: OMLXClient) {
+    private let client: OMLXClient
+    private let calculationRunner: CalculationRunner?
+
+    init(client: OMLXClient, calculationRunner: CalculationRunner? = nil) {
         self.client = client
+        self.calculationRunner = calculationRunner
     }
 
     func generatePlan(instruction: String,
@@ -25,57 +59,569 @@ actor AIPlanner {
                       ocr: [Int: OCRPageResult],
                       ocrAvailable: Bool,
                       sourceURL: URL? = nil,
+                      pythonExecutable: String? = nil,
+                      attachAllScannedImages: Bool = false,
                       maxImageMegapixels: Int = 100,
                       contextLength: Int? = nil,
-                      visionContextLength: Int? = nil) async throws -> PlanOutcome {
+                      visionContextLength: Int? = nil,
+                      enableAgentLoop: Bool = true,
+                      maxAgentSteps: Int = 8,
+                      onStatus: (@Sendable (String) -> Void)? = nil) async throws -> PlanOutcome {
         let config = await client.currentConfig()
-        let system = ChatMessage.system(PromptLibrary.systemPrompt())
-        let schema = OperationCatalog.planJSONSchema()
-
-        // Optional local vision fallback for up to 2 scanned pages with low/missing OCR.
         let visionModel = config.visionModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pdfDocument = sourceURL.flatMap { PDFDocument(url: $0) }
+        let canUseVision = !visionModel.isEmpty && pdfDocument != nil
+
+        let resolvedCalcRunner: CalculationRunner?
+        if let calculationRunner {
+            resolvedCalcRunner = calculationRunner
+        } else if let pythonExecutable, !pythonExecutable.isEmpty {
+            resolvedCalcRunner = { args in
+                try await PythonBridge.shared.calculate(args, pythonExecutable: pythonExecutable)
+            }
+        } else {
+            resolvedCalcRunner = nil
+        }
+
+        // Attach rendered images up front when explicitly requested by the user (up to 4 scanned pages)
+        // or automatically for up to 2 scanned pages whose OCR confidence is below 0.55.
         var attachedPages: [Int] = []
         var imageURLs: [String] = []
-        if !visionModel.isEmpty, let sourceURL {
-            let candidates = document.pages
-                .filter { page in
-                    page.classification == "scanned" && (ocr[page.number]?.averageConfidence ?? 0) < 0.55
-                }
-                .prefix(2)
-            if !candidates.isEmpty, let pdf = PDFDocument(url: sourceURL) {
-                for pageInfo in candidates {
-                    if let pdfPage = pdf.page(at: pageInfo.number - 1),
-                       let dataURL = OCRService.renderJPEGDataURL(
-                           page: pdfPage,
-                           dpi: 120,
-                           quality: 0.78,
-                           maxMegapixels: min(25, max(1, maxImageMegapixels))
-                       ) {
-                        attachedPages.append(pageInfo.number)
-                        imageURLs.append(dataURL)
-                    }
+        if canUseVision, let pdf = pdfDocument {
+            let candidates: [PDFPageInfo]
+            if attachAllScannedImages {
+                candidates = Array(document.pages.filter { $0.classification == "scanned" || $0.imageCount > 0 }.prefix(4))
+            } else {
+                candidates = Array(document.pages.filter {
+                    $0.classification == "scanned" && (ocr[$0.number]?.averageConfidence ?? 0) < 0.55
+                }.prefix(2))
+            }
+            for pageInfo in candidates {
+                if let pdfPage = pdf.page(at: pageInfo.number - 1),
+                   let dataURL = OCRService.renderJPEGDataURL(
+                       page: pdfPage,
+                       dpi: 120,
+                       quality: 0.78,
+                       maxMegapixels: min(25, max(1, maxImageMegapixels))
+                   ) {
+                    attachedPages.append(pageInfo.number)
+                    imageURLs.append(dataURL)
                 }
             }
         }
 
-        var usedVision = !imageURLs.isEmpty
-        var activeModel: String? = usedVision ? visionModel : nil
-        let initialContext = usedVision ? (visionContextLength ?? contextLength) : contextLength
-        let userText = PromptLibrary.planUserPrompt(
+        if enableAgentLoop {
+            do {
+                if let agentOutcome = try await runAgentLoop(
+                    instruction: instruction,
+                    document: document,
+                    ocr: ocr,
+                    ocrAvailable: ocrAvailable,
+                    pdfDocument: pdfDocument,
+                    calcRunner: resolvedCalcRunner,
+                    visionModel: visionModel,
+                    initialAttachedPages: attachedPages,
+                    initialImageURLs: imageURLs,
+                    maxImageMegapixels: maxImageMegapixels,
+                    contextLength: contextLength,
+                    visionContextLength: visionContextLength,
+                    maxSteps: max(2, maxAgentSteps),
+                    onStatus: onStatus
+                ) {
+                    return finalizeOutcome(agentOutcome, instruction: instruction, document: document,
+                                           ocr: ocr, ocrAvailable: ocrAvailable)
+                }
+            } catch let failure as EngineFailure where failure.code == "tools_unsupported" {
+                AppLogger.log(.info, category: "Planner",
+                              message: "Endpoint does not support tool calling; falling back to plain-JSON planning.")
+                onStatus?("Retrying with plain-JSON planner…")
+            }
+        }
+
+        let singleShot = try await runSingleShotPlan(
             instruction: instruction,
             document: document,
             ocr: ocr,
-            contextLength: initialContext,
-            attachedVisionPages: attachedPages
+            ocrAvailable: ocrAvailable,
+            config: config,
+            visionModel: visionModel,
+            attachedPages: attachedPages,
+            imageURLs: imageURLs,
+            contextLength: contextLength,
+            visionContextLength: visionContextLength,
+            onStatus: onStatus
         )
-        var user = ChatMessage.user(userText, images: imageURLs)
+        return finalizeOutcome(singleShot, instruction: instruction, document: document,
+                               ocr: ocr, ocrAvailable: ocrAvailable)
+    }
 
+    // MARK: - Agentic multi-step planning loop
+
+    private struct CandidatePlan {
+        let plan: ModificationPlan
+        let rawResponse: String
+        let issues: [PlanIssue]
+        let blockingCount: Int
+        let needsCalc: Bool
+    }
+
+    private func runAgentLoop(instruction: String,
+                              document: PDFDocumentInfo,
+                              ocr: [Int: OCRPageResult],
+                              ocrAvailable: Bool,
+                              pdfDocument: PDFDocument?,
+                              calcRunner: CalculationRunner?,
+                              visionModel: String,
+                              initialAttachedPages: [Int],
+                              initialImageURLs: [String],
+                              maxImageMegapixels: Int,
+                              contextLength: Int?,
+                              visionContextLength: Int?,
+                              maxSteps: Int,
+                              onStatus: (@Sendable (String) -> Void)?) async throws -> PlanOutcome? {
+        var usedVision = !initialImageURLs.isEmpty
+        var visionDisabled = visionModel.isEmpty || pdfDocument == nil
+        var activeModel: String? = usedVision ? visionModel : nil
+        var inspectedPages = Set(initialAttachedPages)
+        var includeVisionTool = !visionDisabled
+        let includeCalcTool = calcRunner != nil
+
+        var tools = OperationCatalog.agentToolSchemas(
+            includeVision: includeVisionTool,
+            includeCalculation: includeCalcTool
+        )
+        let activeContext = usedVision ? (visionContextLength ?? contextLength) : contextLength
+        let system = ChatMessage.system(PromptLibrary.systemPrompt(
+            for: document,
+            instruction: instruction,
+            agentMode: true,
+            includeVisionTool: includeVisionTool,
+            includeCalcTool: includeCalcTool
+        ))
+        let initialUser = ChatMessage.user(
+            PromptLibrary.planUserPrompt(
+                instruction: instruction,
+                document: document,
+                ocr: ocr,
+                contextLength: activeContext,
+                attachedVisionPages: initialAttachedPages,
+                agentMode: true
+            ),
+            images: initialImageURLs
+        )
+        var messages: [ChatMessage] = [system, initialUser]
+
+        var attempts = 0
+        var toolSteps = 0
+        var totalDuration: Double = 0
+        var totalUsage: ChatUsage?
+        var lastModel = activeModel ?? ""
+        var usedDeterministicCalc = false
+        var bestCandidate: CandidatePlan?
+        var transcript: [String] = []
+        var sawAnyToolCall = false
+
+        func recordCandidate(_ plan: ModificationPlan, raw: String, issues: [PlanIssue]) {
+            let blockingCount = issues.filter { $0.severity == .error }.count
+            let needsCalc = !usedDeterministicCalc
+                && ModificationPlanValidator.missingDeterministicCalculation(plan: plan, instruction: instruction)
+            let candidate = CandidatePlan(
+                plan: plan,
+                rawResponse: raw,
+                issues: issues,
+                blockingCount: blockingCount,
+                needsCalc: needsCalc
+            )
+            guard let current = bestCandidate else {
+                bestCandidate = candidate
+                return
+            }
+            if candidate.blockingCount < current.blockingCount
+                || (candidate.blockingCount == current.blockingCount && !candidate.needsCalc && current.needsCalc) {
+                bestCandidate = candidate
+            }
+        }
+
+        for step in 1...maxSteps {
+            try Task.checkCancellation()
+            onStatus?(step == 1 ? "Analyzing request…" : "Agent step \(step) of \(maxSteps)…")
+
+            let result: ChatResult
+            do {
+                // Keep native model thinking enabled during planning (no forced json_schema grammar).
+                result = try await client.chat(
+                    messages: messages,
+                    jsonSchema: nil,
+                    tools: tools,
+                    toolChoice: "auto",
+                    model: activeModel,
+                    disableThinking: false
+                )
+            } catch let failure as EngineFailure
+                where usedVision && (failure.code == "vision_unsupported" || failure.code == "model_not_found") {
+                AppLogger.log(.warning, category: "Planner",
+                              message: "Vision model fallback inside agent loop: \(failure.message)")
+                usedVision = false
+                visionDisabled = true
+                includeVisionTool = false
+                activeModel = nil
+                tools = OperationCatalog.agentToolSchemas(includeVision: false, includeCalculation: includeCalcTool)
+                messages = messages.map { msg in
+                    msg.hasImages ? ChatMessage(role: msg.role, content: msg.content) : msg
+                }
+                continue
+            } catch let failure as EngineFailure where failure.code == "tools_unsupported" {
+                throw failure
+            } catch let failure as EngineFailure where failure.code == "server_error" && step == 1 && !sawAnyToolCall {
+                // Some local servers emit a generic 400/500 when `tools` is supplied without mentioning the keyword.
+                throw EngineFailure(code: "tools_unsupported", message: failure.message, details: failure.details)
+            }
+
+            attempts += 1
+            totalDuration += result.duration
+            totalUsage = totalUsage + result.usage
+            lastModel = result.model
+
+            if !result.toolCalls.isEmpty {
+                sawAnyToolCall = true
+                messages.append(.assistant(result.content, toolCalls: result.toolCalls))
+                var pendingImages: [(page: Int, dataURL: String)] = []
+
+                for call in result.toolCalls {
+                    toolSteps += 1
+                    let args = call.parsedArguments() ?? [:]
+                    let statusLabel = Self.toolStatusDescription(name: call.name, args: args)
+                    onStatus?("Step \(step) · \(statusLabel)")
+                    transcript.append("[tool:\(call.name)] \(call.arguments.prefix(400))")
+
+                    switch call.name {
+                    case "read_page":
+                        let pageNum = Self.intValue(args["page"]) ?? 1
+                        let includeCoords = Self.boolValue(args["include_coords"]) ?? false
+                        let text = PromptLibrary.formatFullPage(
+                            number: pageNum,
+                            document: document,
+                            ocr: ocr,
+                            includeCoords: includeCoords
+                        )
+                        messages.append(.tool(callID: call.id, name: call.name, content: String(text.prefix(24_000))))
+
+                    case "search_document":
+                        let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let mode = (args["match"] as? String)?.lowercased() ?? "exact"
+                        let pageSpec = Self.pageSpecValue(args["page"])
+                        let payload = Self.executeSearchTool(
+                            query: query,
+                            pageSpec: pageSpec,
+                            mode: mode,
+                            document: document,
+                            ocr: ocr,
+                            pdfDocument: pdfDocument
+                        )
+                        messages.append(.tool(callID: call.id, name: call.name, content: payload))
+
+                    case "inspect_page_image":
+                        let pageNum = Self.intValue(args["page"]) ?? 1
+                        if visionDisabled || pdfDocument == nil {
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: #"{"error":"No vision model is configured for image inspection."}"#))
+                        } else if pageNum < 1 || pageNum > document.pageCount {
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: #"{"error":"Page \#(pageNum) is out of range (1..\#(document.pageCount))."}"#))
+                        } else if inspectedPages.count >= 4 && !inspectedPages.contains(pageNum) {
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: #"{"error":"Image inspection limit reached (max 4 pages per run)."}"#))
+                        } else if let pdfPage = pdfDocument?.page(at: pageNum - 1),
+                                  let dataURL = OCRService.renderJPEGDataURL(
+                                      page: pdfPage,
+                                      dpi: 140,
+                                      quality: 0.80,
+                                      maxMegapixels: min(25, max(1, maxImageMegapixels))
+                                  ) {
+                            inspectedPages.insert(pageNum)
+                            usedVision = true
+                            activeModel = visionModel
+                            pendingImages.append((pageNum, dataURL))
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: #"{"status":"attached","page":\#(pageNum),"note":"See the attached image in the following message."}"#))
+                        } else {
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: #"{"error":"Failed to render page \#(pageNum)."}"#))
+                        }
+
+                    case "calculate_totals":
+                        guard let calcRunner else {
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: #"{"error":"Calculation engine is unavailable during planning; include a recalculate_totals operation instead."}"#))
+                            break
+                        }
+                        do {
+                            let jsonArgs = Self.toJSONValueDict(args)
+                            let calcResult = try await calcRunner(jsonArgs)
+                            usedDeterministicCalc = true
+                            let rendered = Self.encodeJSONValue(calcResult)
+                            transcript.append("[calc_result] \(rendered.prefix(600))")
+                            messages.append(.tool(callID: call.id, name: call.name, content: rendered))
+                        } catch {
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: Self.encodeJSONObject(["error": error.localizedDescription])))
+                        }
+
+                    case "format_amount":
+                        guard let calcRunner else {
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: #"{"error":"Formatting engine is unavailable during planning; include a convert_amount_to_words operation instead."}"#))
+                            break
+                        }
+                        do {
+                            let baseArgs = Self.toJSONValueDict(args)
+                            let wordsArgs = baseArgs.merging(["mode": .string("words")]) { _, new in new }
+                            let fmtArgs = baseArgs.merging(["mode": .string("format")]) { _, new in new }
+                            async let wordsVal = calcRunner(wordsArgs)
+                            async let fmtVal = calcRunner(fmtArgs)
+                            let wordsOut = try await wordsVal
+                            let fmtOut = try await fmtVal
+                            let response: [String: Any] = [
+                                "formatted": fmtOut["formatted"]?.stringValue ?? "",
+                                "words": wordsOut["words"]?.stringValue ?? ""
+                            ]
+                            usedDeterministicCalc = true
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: Self.encodeJSONObject(response)))
+                        } catch {
+                            messages.append(.tool(callID: call.id, name: call.name,
+                                                  content: Self.encodeJSONObject(["error": error.localizedDescription])))
+                        }
+
+                    case "submit_plan":
+                        do {
+                            let submitted = try decodePlan(from: call.arguments, finishReason: result.finishReason)
+                            let issues = ModificationPlanValidator.validate(
+                                submitted,
+                                document: document,
+                                ocrAvailable: ocrAvailable,
+                                ocr: ocr,
+                                instruction: instruction,
+                                alreadyCalculated: usedDeterministicCalc
+                            )
+                            let blocking = issues.filter { $0.severity == .error }
+                            let needsCalc = !usedDeterministicCalc
+                                && ModificationPlanValidator.missingDeterministicCalculation(plan: submitted, instruction: instruction)
+                            let formattedRaw = call.arguments
+                            recordCandidate(submitted, raw: formattedRaw, issues: issues)
+
+                            if blocking.isEmpty && !needsCalc {
+                                return PlanOutcome(
+                                    plan: submitted,
+                                    rawResponse: formattedRaw,
+                                    model: lastModel,
+                                    duration: totalDuration,
+                                    usage: totalUsage,
+                                    issues: issues,
+                                    attempts: attempts,
+                                    usedVisionModel: usedVision,
+                                    toolSteps: toolSteps,
+                                    usedDeterministicCalculation: usedDeterministicCalc,
+                                    usedAgentLoop: true
+                                )
+                            }
+
+                            var feedback = blocking.map { "ERROR\($0.operationID.map { " [\($0)]" } ?? ""): \($0.message)" }
+                            if needsCalc {
+                                let hint = includeCalcTool
+                                    ? "ERROR: The instruction asks to recalculate totals or tax. Call `calculate_totals` (not mental arithmetic) first, inspect the returned formatted strings, and re-submit the updated plan."
+                                    : "ERROR: The instruction asks to recalculate totals or tax. Include a `recalculate_totals` operation with a structured `calculation` object (items with quantity, unit_price, tax_rate, plus tax_mode and currency)."
+                                feedback.append(hint)
+                            }
+                            let warnings = issues.filter { $0.severity == .warning }.prefix(4).map { "WARNING: \($0.message)" }
+                            messages.append(.tool(callID: call.id, name: call.name, content: Self.encodeJSONObject([
+                                "accepted": false,
+                                "errors": feedback,
+                                "warnings": warnings,
+                                "instruction": "Fix every error above and call submit_plan again."
+                            ])))
+                        } catch let failure as EngineFailure {
+                            let detail = failure.details ?? failure.message
+                            messages.append(.tool(callID: call.id, name: call.name, content: Self.encodeJSONObject([
+                                "accepted": false,
+                                "errors": [detail],
+                                "instruction": "Provide valid JSON arguments with `summary` and a non-empty `operations` array, then call submit_plan again."
+                            ])))
+                        }
+
+                    default:
+                        messages.append(.tool(callID: call.id, name: call.name, content: Self.encodeJSONObject([
+                            "error": "Unknown tool '\(call.name)'. Available tools: \(tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }.joined(separator: ", "))."
+                        ])))
+                    }
+                }
+
+                if !pendingImages.isEmpty {
+                    let labels = pendingImages.map { "page \($0.page)" }.joined(separator: ", ")
+                    messages.append(.user(
+                        "Attached rendered image(s) for \(labels). Continue inspecting or call `submit_plan`.",
+                        images: pendingImages.map(\.dataURL)
+                    ))
+                }
+                continue
+            }
+
+            // No tool calls in this turn — check if the model emitted a direct JSON modification plan.
+            if let directPlan = try? decodePlan(from: result.content, finishReason: result.finishReason) {
+                let issues = ModificationPlanValidator.validate(
+                    directPlan,
+                    document: document,
+                    ocrAvailable: ocrAvailable,
+                    ocr: ocr,
+                    instruction: instruction,
+                    alreadyCalculated: usedDeterministicCalc
+                )
+                let blocking = issues.filter { $0.severity == .error }
+                let needsCalc = !usedDeterministicCalc
+                    && ModificationPlanValidator.missingDeterministicCalculation(plan: directPlan, instruction: instruction)
+                recordCandidate(directPlan, raw: result.content, issues: issues)
+                if blocking.isEmpty && !needsCalc {
+                    return PlanOutcome(
+                        plan: directPlan,
+                        rawResponse: result.content,
+                        model: lastModel,
+                        duration: totalDuration,
+                        usage: totalUsage,
+                        issues: issues,
+                        attempts: attempts,
+                        usedVisionModel: usedVision,
+                        toolSteps: toolSteps,
+                        usedDeterministicCalculation: usedDeterministicCalc,
+                        usedAgentLoop: sawAnyToolCall
+                    )
+                }
+                var repairIssues = blocking
+                if needsCalc {
+                    let msg = includeCalcTool
+                        ? "Your instruction requires recalculating totals or tax. Call `calculate_totals` first, then submit the updated plan with verified values."
+                        : "Your instruction requires recalculating totals or tax. Include a `recalculate_totals` operation with a structured `calculation` object."
+                    repairIssues.append(PlanIssue(severity: .error, message: msg, operationID: nil))
+                }
+                messages.append(.assistant(String(result.content.prefix(3_000))))
+                messages.append(.user(PromptLibrary.retryPrompt(
+                    original: instruction,
+                    previousResponse: result.content,
+                    issues: repairIssues
+                )))
+                continue
+            }
+
+            // Model replied with plain prose/reasoning instead of a tool call or JSON plan.
+            if step == 1 && !sawAnyToolCall {
+                // Retry once inside the loop explicitly nudging `submit_plan` or raw JSON;
+                // if that still fails we fall through to the single-shot plain/schema fallback.
+                messages.append(.assistant(String(result.content.prefix(2_000))))
+                messages.append(.user("Please call `submit_plan` (or invoke `search_document` / `calculate_totals` first if needed). Do not reply with prose only."))
+                continue
+            }
+            messages.append(.assistant(String(result.content.prefix(2_000))))
+            messages.append(.user("Finalize now by calling `submit_plan` with `summary` and `operations`."))
+        }
+
+        if let best = bestCandidate {
+            return PlanOutcome(
+                plan: best.plan,
+                rawResponse: best.rawResponse,
+                model: lastModel,
+                duration: totalDuration,
+                usage: totalUsage,
+                issues: best.issues,
+                attempts: attempts,
+                usedVisionModel: usedVision,
+                toolSteps: toolSteps,
+                usedDeterministicCalculation: usedDeterministicCalc,
+                usedAgentLoop: sawAnyToolCall
+            )
+        }
+
+        // One concise wrap-up call with pruned schema if the agent exhausted all tool steps without submitting.
+        if sawAnyToolCall {
+            onStatus?("Finalizing modification plan…")
+            messages.append(.user("Tool budget reached. Return the complete final modification plan now as a single raw JSON object with `schema_version`, `summary`, and `operations`."))
+            let finalResult = try await client.chat(
+                messages: messages,
+                jsonSchema: OperationCatalog.planJSONSchema(for: document, instruction: instruction),
+                model: activeModel,
+                disableThinking: false
+            )
+            attempts += 1
+            totalDuration += finalResult.duration
+            totalUsage = totalUsage + finalResult.usage
+            let plan = try decodePlan(from: finalResult.content, finishReason: finalResult.finishReason)
+            let issues = ModificationPlanValidator.validate(
+                plan,
+                document: document,
+                ocrAvailable: ocrAvailable,
+                ocr: ocr,
+                instruction: instruction,
+                alreadyCalculated: usedDeterministicCalc
+            )
+            return PlanOutcome(
+                plan: plan,
+                rawResponse: finalResult.content,
+                model: finalResult.model,
+                duration: totalDuration,
+                usage: totalUsage,
+                issues: issues,
+                attempts: attempts,
+                usedVisionModel: usedVision,
+                toolSteps: toolSteps,
+                usedDeterministicCalculation: usedDeterministicCalc,
+                usedAgentLoop: true
+            )
+        }
+
+        return nil
+    }
+
+    // MARK: - Single-shot fallback (thinking enabled, plain JSON first, pruned schema on decode failure)
+
+    private func runSingleShotPlan(instruction: String,
+                                   document: PDFDocumentInfo,
+                                   ocr: [Int: OCRPageResult],
+                                   ocrAvailable: Bool,
+                                   config: AIConfig,
+                                   visionModel: String,
+                                   attachedPages: [Int],
+                                   imageURLs: [String],
+                                   contextLength: Int?,
+                                   visionContextLength: Int?,
+                                   onStatus: (@Sendable (String) -> Void)?) async throws -> PlanOutcome {
+        let system = ChatMessage.system(PromptLibrary.systemPrompt(
+            for: document,
+            instruction: instruction,
+            agentMode: false
+        ))
+        let prunedSchema = OperationCatalog.planJSONSchema(for: document, instruction: instruction)
+        var usedVision = !imageURLs.isEmpty
+        var activeModel: String? = usedVision ? visionModel : nil
+        let initialContext = usedVision ? (visionContextLength ?? contextLength) : contextLength
+        var user = ChatMessage.user(
+            PromptLibrary.planUserPrompt(
+                instruction: instruction,
+                document: document,
+                ocr: ocr,
+                contextLength: initialContext,
+                attachedVisionPages: attachedPages,
+                agentMode: false
+            ),
+            images: imageURLs
+        )
+
+        onStatus?("Generating modification plan…")
         let first: ChatResult
         do {
+            // Plain JSON with thinking enabled first to avoid grammar degradation on large anyOf unions.
             first = try await client.chat(
                 messages: [system, user],
-                jsonSchema: schema,
-                model: activeModel
+                jsonSchema: nil,
+                model: activeModel,
+                disableThinking: false
             )
         } catch let failure as EngineFailure where usedVision && (failure.code == "vision_unsupported" || failure.code == "model_not_found") {
             AppLogger.log(.warning, category: "Planner", message: "Vision model fallback triggered: \(failure.message)")
@@ -85,11 +631,13 @@ actor AIPlanner {
                 instruction: instruction,
                 document: document,
                 ocr: ocr,
-                contextLength: contextLength
+                contextLength: contextLength,
+                agentMode: false
             ))
             first = try await client.chat(
                 messages: [system, user],
-                jsonSchema: schema
+                jsonSchema: nil,
+                disableThinking: false
             )
         }
 
@@ -97,6 +645,7 @@ actor AIPlanner {
         var attempts = 1
         var raw = first.content
         var duration = first.duration
+        var usage = first.usage
         var plan: ModificationPlan
 
         do {
@@ -105,15 +654,12 @@ actor AIPlanner {
             AppLogger.log(
                 .warning,
                 category: "Planner",
-                message: "Initial plan decode failed; retrying with plain JSON output",
+                message: "Plain-JSON plan decode failed; retrying with structured JSON schema",
                 containsDocumentText: false
             )
-            let hasParseableJSON = !JSONExtraction
-                .candidateStrings(from: currentResult.content, includeReasoningFallback: false)
-                .compactMap(JSONExtraction.parseJSONData)
-                .isEmpty
+            onStatus?("Retrying with structured schema…")
             let retryMessages: [ChatMessage]
-            if (currentResult.usedStructuredOutput && !hasParseableJSON) || currentResult.finishReason == "length" {
+            if currentResult.finishReason == "length" {
                 retryMessages = [system, user]
             } else {
                 let repairPrompt = PromptLibrary.decodeRetryPrompt(
@@ -121,15 +667,15 @@ actor AIPlanner {
                     previousResponse: currentResult.content,
                     reason: firstFailure.details ?? firstFailure.message
                 )
-                retryMessages = [system, user, .assistant(String(currentResult.content.prefix(2000))), .user(repairPrompt)]
+                retryMessages = [system, user, .assistant(String(currentResult.content.prefix(2_000))), .user(repairPrompt)]
             }
-
             let retryResult: ChatResult
             do {
                 retryResult = try await client.chat(
                     messages: retryMessages,
-                    jsonSchema: nil,
-                    model: activeModel
+                    jsonSchema: prunedSchema,
+                    model: activeModel,
+                    disableThinking: false
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -138,65 +684,28 @@ actor AIPlanner {
             }
             attempts += 1
             duration += retryResult.duration
+            usage = usage + retryResult.usage
             raw = retryResult.content
             currentResult = retryResult
-
-            do {
-                plan = try decodePlan(from: retryResult.content, finishReason: retryResult.finishReason)
-            } catch let secondFailure as EngineFailure {
-                let hasTextModel = !config.reasoningModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                guard usedVision, hasTextModel, (document.hasTextLayer || !ocr.isEmpty) else {
-                    throw secondFailure
-                }
-                AppLogger.log(
-                    .warning,
-                    category: "Planner",
-                    message: "Vision plan decode failed twice; retrying with text model",
-                    containsDocumentText: false
-                )
-                usedVision = false
-                activeModel = nil
-                user = ChatMessage.user(PromptLibrary.planUserPrompt(
-                    instruction: instruction,
-                    document: document,
-                    ocr: ocr,
-                    contextLength: contextLength
-                ))
-                let textRetry: ChatResult
-                do {
-                    textRetry = try await client.chat(
-                        messages: [system, user],
-                        jsonSchema: nil,
-                        model: nil
-                    )
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch let textFailure as EngineFailure where textFailure.code == "empty_completion" {
-                    throw secondFailure
-                }
-                attempts += 1
-                duration += textRetry.duration
-                raw = textRetry.content
-                currentResult = textRetry
-                plan = try decodePlan(from: textRetry.content, finishReason: textRetry.finishReason)
-            }
+            plan = try decodePlan(from: retryResult.content, finishReason: retryResult.finishReason)
         }
 
-        var issues = ModificationPlanValidator.validate(plan,
-                                                        document: document,
-                                                        ocrAvailable: ocrAvailable,
-                                                        ocr: ocr,
-                                                        instruction: instruction)
-
+        var issues = ModificationPlanValidator.validate(
+            plan,
+            document: document,
+            ocrAvailable: ocrAvailable,
+            ocr: ocr,
+            instruction: instruction
+        )
         let blocking = issues.filter { $0.severity == .error }
-        let needsCalcRetry = ModificationPlanValidator.missingDeterministicCalculation(plan: plan,
-                                                                                       instruction: instruction)
+        let needsCalcRetry = ModificationPlanValidator.missingDeterministicCalculation(plan: plan, instruction: instruction)
         if !blocking.isEmpty || needsCalcRetry {
+            onStatus?("Refining plan after validation…")
             var retryIssues = blocking
             if needsCalcRetry {
                 retryIssues.append(PlanIssue(
                     severity: .error,
-                    message: "The instruction asks to recalculate totals or tax, so include a recalculate_totals operation with a structured calculation object (items, quantities, unit_price, tax_rate, tax_mode, currency) instead of computing totals in warnings or prose.",
+                    message: "The instruction asks to recalculate totals or tax, so include a recalculate_totals operation with a structured calculation object (items with description, quantity, unit_price, tax_rate, plus tax_mode and currency) instead of computing totals in warnings or prose.",
                     operationID: nil
                 ))
             }
@@ -205,25 +714,25 @@ actor AIPlanner {
                 previousResponse: currentResult.content,
                 issues: retryIssues
             )
-            let hasSchemaMismatch = blocking.contains {
-                $0.message.contains("unsupported parameter") || $0.message.contains("missing required parameter")
-            }
             let second = try await client.chat(
-                messages: [system, user, .assistant(currentResult.content), .user(retryMessage)],
-                jsonSchema: (currentResult.usedStructuredOutput && hasSchemaMismatch) ? nil : schema,
-                model: activeModel
+                messages: [system, user, .assistant(String(currentResult.content.prefix(3_000))), .user(retryMessage)],
+                jsonSchema: nil,
+                model: activeModel,
+                disableThinking: false
             )
             attempts += 1
             duration += second.duration
+            usage = usage + second.usage
             if let repaired = try? decodePlan(from: second.content, finishReason: second.finishReason) {
-                let repairedIssues = ModificationPlanValidator.validate(repaired,
-                                                                        document: document,
-                                                                        ocrAvailable: ocrAvailable,
-                                                                        ocr: ocr,
-                                                                        instruction: instruction)
+                let repairedIssues = ModificationPlanValidator.validate(
+                    repaired,
+                    document: document,
+                    ocrAvailable: ocrAvailable,
+                    ocr: ocr,
+                    instruction: instruction
+                )
                 let repairedBlocking = repairedIssues.filter { $0.severity == .error }
-                let repairedNeedsCalc = ModificationPlanValidator.missingDeterministicCalculation(plan: repaired,
-                                                                                                  instruction: instruction)
+                let repairedNeedsCalc = ModificationPlanValidator.missingDeterministicCalculation(plan: repaired, instruction: instruction)
                 let improved: Bool
                 if !blocking.isEmpty {
                     improved = repairedBlocking.count < blocking.count
@@ -240,7 +749,25 @@ actor AIPlanner {
             }
         }
 
-        // Fill a missing remove_text target only when the user wrote a quoted string.
+        return PlanOutcome(
+            plan: plan,
+            rawResponse: raw,
+            model: currentResult.model,
+            duration: duration,
+            usage: usage,
+            issues: issues,
+            attempts: attempts,
+            usedVisionModel: usedVision
+        )
+    }
+
+    private func finalizeOutcome(_ outcome: PlanOutcome,
+                                 instruction: String,
+                                 document: PDFDocumentInfo,
+                                 ocr: [Int: OCRPageResult],
+                                 ocrAvailable: Bool) -> PlanOutcome {
+        var plan = outcome.plan
+        var issues = outcome.issues
         var repaired = false
         if let quoted = Self.firstQuotedSegment(in: instruction) {
             for index in plan.operations.indices where plan.operations[index].type == "remove_text" {
@@ -253,29 +780,214 @@ actor AIPlanner {
             }
         }
         if repaired {
-            issues = ModificationPlanValidator.validate(plan,
-                                                        document: document,
-                                                        ocrAvailable: ocrAvailable,
-                                                        ocr: ocr,
-                                                        instruction: instruction)
+            issues = ModificationPlanValidator.validate(
+                plan,
+                document: document,
+                ocrAvailable: ocrAvailable,
+                ocr: ocr,
+                instruction: instruction,
+                alreadyCalculated: outcome.usedDeterministicCalculation
+            )
             issues.append(PlanIssue(
                 severity: .warning,
                 message: "The model omitted the target text, so the quoted text from your instruction was used. Please confirm it is correct.",
                 operationID: plan.operations.first?.id
             ))
         }
-
         return PlanOutcome(
             plan: plan,
-            rawResponse: raw,
-            model: currentResult.model,
-            duration: duration,
-            usage: currentResult.usage,
+            rawResponse: outcome.rawResponse,
+            model: outcome.model,
+            duration: outcome.duration,
+            usage: outcome.usage,
             issues: issues,
-            attempts: attempts,
-            usedVisionModel: usedVision
+            attempts: outcome.attempts,
+            usedVisionModel: outcome.usedVisionModel,
+            toolSteps: outcome.toolSteps,
+            usedDeterministicCalculation: outcome.usedDeterministicCalculation,
+            usedAgentLoop: outcome.usedAgentLoop
         )
     }
+
+    // MARK: - Local read-only tool helpers
+
+    nonisolated static func executeSearchTool(query: String,
+                                              pageSpec: PageSpec?,
+                                              mode: String,
+                                              document: PDFDocumentInfo,
+                                              ocr: [Int: OCRPageResult],
+                                              pdfDocument: PDFDocument?,
+                                              maxMatches: Int = 40) -> String {
+        guard !query.isEmpty else {
+            return #"{"error":"query must be non-empty"}"#
+        }
+        var dummyOp = PlanOperation(id: "search", type: "remove_text")
+        dummyOp.pages = pageSpec ?? .string("all")
+        let targetPages = ModificationPlanValidator.targetPages(dummyOp, pageCount: max(1, document.pageCount))
+        let pageSet = Set(targetPages)
+        var matches: [[String: Any]] = []
+        var nativeMatchedPages = Set<Int>()
+        var truncated = false
+
+        func roundedBox(_ rect: CGRect) -> [Double] {
+            [
+                round(rect.minX * 10) / 10,
+                round(rect.minY * 10) / 10,
+                round(rect.maxX * 10) / 10,
+                round(rect.maxY * 10) / 10
+            ]
+        }
+
+        if let pdfDocument, mode != "regex" {
+            let selections = pdfDocument.findString(query, withOptions: [.caseInsensitive])
+            for selection in selections {
+                for pdfPage in selection.pages {
+                    let pageNumber = pdfDocument.index(for: pdfPage) + 1
+                    guard pageSet.contains(pageNumber) else { continue }
+                    let rawBounds = selection.bounds(for: pdfPage)
+                    guard rawBounds.width > 0.5, rawBounds.height > 0.5 else { continue }
+                    let pageSize = OCRService.displayPageSize(for: pdfPage)
+                    let upright = rawBounds.applying(pdfPage.transform(for: .mediaBox))
+                    let topLeft = CGRect(
+                        x: upright.minX,
+                        y: pageSize.height - upright.maxY,
+                        width: upright.width,
+                        height: upright.height
+                    )
+                    nativeMatchedPages.insert(pageNumber)
+                    if matches.count >= maxMatches {
+                        truncated = true
+                        continue
+                    }
+                    let lineContext = (selection.copy() as? PDFSelection).flatMap { copy -> String? in
+                        copy.extendForLineBoundaries()
+                        return copy.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } ?? query
+                    matches.append([
+                        "page": pageNumber,
+                        "source": "native",
+                        "matched_text": selection.string ?? query,
+                        "bbox": roundedBox(topLeft),
+                        "row_text": String(lineContext.prefix(220))
+                    ])
+                }
+            }
+        }
+
+        for page in targetPages where !nativeMatchedPages.contains(page) {
+            guard let ocrPage = ocr[page], !ocrPage.lines.isEmpty else { continue }
+            let rows = PromptLibrary.groupOCRLinesIntoRows(ocrPage.lines, page: page)
+            let rects = PlanHighlightResolver.matchRects(target: query, in: ocrPage, mode: mode, preferSpan: true)
+            for rect in rects {
+                if matches.count >= maxMatches {
+                    truncated = true
+                    continue
+                }
+                let nearestRow = rows.min { abs($0.unionRect.midY - rect.midY) < abs($1.unionRect.midY - rect.midY) }
+                matches.append([
+                    "page": page,
+                    "source": "ocr",
+                    "matched_text": query,
+                    "bbox": roundedBox(rect),
+                    "row": nearestRow?.label ?? "",
+                    "row_text": String((nearestRow?.formatted(includeCoords: false) ?? "").prefix(220))
+                ])
+            }
+        }
+
+        var response: [String: Any] = [
+            "query": query,
+            "match_mode": mode,
+            "count": matches.count,
+            "matches": matches
+        ]
+        if truncated {
+            response["truncated"] = true
+            response["note"] = "Showing first \(maxMatches) matches; narrow `page` or `query` to see more."
+        } else if matches.count > 1 {
+            response["note"] = "Multiple matches found. Pass a match's `bbox` on `replace_text` to change only that occurrence, or omit `bbox` to replace every match on that page."
+        }
+        return encodeJSONObject(response)
+    }
+
+    private static func toolStatusDescription(name: String, args: [String: Any]) -> String {
+        switch name {
+        case "read_page":
+            let page = intValue(args["page"]) ?? 1
+            return "Reading page \(page)…"
+        case "search_document":
+            let q = ((args["query"] as? String) ?? "").prefix(28)
+            return q.isEmpty ? "Searching document…" : "Searching “\(q)”…"
+        case "inspect_page_image":
+            let page = intValue(args["page"]) ?? 1
+            return "Inspecting page \(page) image…"
+        case "calculate_totals":
+            return "Calculating totals in Python…"
+        case "format_amount":
+            return "Formatting amount in Python…"
+        case "submit_plan":
+            return "Validating proposed plan…"
+        default:
+            return "Running \(name)…"
+        }
+    }
+
+    private static func intValue(_ raw: Any?) -> Int? {
+        if let n = raw as? Int { return n }
+        if let d = raw as? Double, d.isFinite { return Int(d.rounded()) }
+        if let s = raw as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    private static func boolValue(_ raw: Any?) -> Bool? {
+        if let b = raw as? Bool { return b }
+        if let s = raw as? String {
+            switch s.lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    private static func pageSpecValue(_ raw: Any?) -> PageSpec? {
+        if let n = raw as? Int { return .single(n) }
+        if let d = raw as? Double, d.isFinite { return .single(Int(d.rounded())) }
+        if let s = raw as? String { return PageSpec.fromUserInput(s) }
+        if let arr = raw as? [Int] { return arr.isEmpty ? nil : .list(arr) }
+        return nil
+    }
+
+    private static func toJSONValueDict(_ dict: [String: Any]) -> [String: JSONValue] {
+        guard JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let decoded = try? JSONDecoder().decode([String: JSONValue].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func encodeJSONValue(_ value: JSONValue) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+
+    nonisolated private static func encodeJSONObject(_ object: [String: Any]) -> String {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+
+    // MARK: - Analysis & explanation
 
     func analyzeDocument(document: PDFDocumentInfo,
                          ocr: [Int: OCRPageResult],

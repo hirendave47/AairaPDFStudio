@@ -45,7 +45,7 @@ OPERATION_ALLOWED_FIELDS: dict[str, set[str]] = {
     "remove_text": {"id", "type", "page", "pages", "target_text", "match", "padding", "fill",
                     "pixel_redaction", "ocr_language", "requires_review", "rationale"},
     "replace_text": {"id", "type", "page", "pages", "target_text", "replacement_text", "match",
-                     "padding", "fill", "text_color", "font", "font_size", "align",
+                     "bbox", "padding", "fill", "text_color", "font", "font_size", "align",
                      "requires_review", "rationale"},
     "add_text": {"id", "type", "page", "pages", "text", "replacement_text", "bbox", "font",
                  "font_size", "color", "align", "requires_review", "rationale"},

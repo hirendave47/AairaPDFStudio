@@ -287,6 +287,11 @@ actor PythonBridge {
         return try await call(command: "extract_tables", pdf: pdf, args: args, pythonExecutable: pythonExecutable)
     }
 
+    func calculate(_ args: [String: JSONValue],
+                   pythonExecutable: String) async throws -> JSONValue {
+        try await call(command: "calc", args: args, pythonExecutable: pythonExecutable, timeout: 30)
+    }
+
     func doctor(pythonExecutable: String) async throws -> JSONValue {
         try await call(command: "doctor", pythonExecutable: pythonExecutable, timeout: 60)
     }

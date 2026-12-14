@@ -67,7 +67,9 @@ final class AppState: ObservableObject {
     @Published var planIssues: [PlanIssue] = []
     @Published var enabledOperationIDs: Set<String> = []
     @Published var lastPlanInstruction: String = ""
+    @Published var attachPageImages = false
     @Published var selectedOperationID: String?
+    private var lastPlanUsedCalcTool = false
     @Published var planHighlights: [PDFTargetHighlight] = []
     @Published var showPlanHighlights = true
     @Published var focusRequest: PlanFocusRequest?
@@ -431,6 +433,7 @@ final class AppState: ObservableObject {
         planIssues = []
         enabledOperationIDs = []
         lastPlanInstruction = ""
+        lastPlanUsedCalcTool = false
         selectedOperationID = nil
         planHighlights = []
         focusRequest = nil
@@ -691,9 +694,16 @@ final class AppState: ObservableObject {
                 ocr: ocrResults,
                 ocrAvailable: true,
                 sourceURL: url,
+                pythonExecutable: effectivePython,
+                attachAllScannedImages: attachPageImages,
                 maxImageMegapixels: settings.maxImageMegapixels,
                 contextLength: reportedContextLength(for: settings.ai.reasoningModel),
-                visionContextLength: reportedContextLength(for: settings.ai.visionModel)
+                visionContextLength: reportedContextLength(for: settings.ai.visionModel),
+                onStatus: { [weak self] status in
+                    Task { @MainActor in
+                        self?.progressMessage = status
+                    }
+                }
             )
 
             let proposed = outcome.plan
@@ -717,6 +727,7 @@ final class AppState: ObservableObject {
             planIssues = mergedIssues
             enabledOperationIDs = Set(proposed.operations.map(\.id))
             lastPlanInstruction = trimmed
+            lastPlanUsedCalcTool = outcome.usedDeterministicCalculation
             selectedOperationID = nil
             planSource = outcome.rawResponse
             redoPlans = []
@@ -743,11 +754,16 @@ final class AppState: ObservableObject {
             }
             let warningCount = proposed.warnings.count + mergedIssues.filter { $0.severity == .warning }.count
             let errorCount = mergedIssues.filter { $0.severity == .error }.count
-            let retryLabel: String? = outcome.attempts > 1
-                ? (outcome.attempts == 2 ? "retried once" : "retried \(outcome.attempts - 1) times")
-                : nil
+            let stepLabel: String? = if outcome.usedAgentLoop && outcome.toolSteps > 0 {
+                outcome.toolSteps == 1 ? "1 tool step" : "\(outcome.toolSteps) tool steps"
+            } else if outcome.attempts > 1 {
+                outcome.attempts == 2 ? "retried once" : "retried \(outcome.attempts - 1) times"
+            } else {
+                nil
+            }
             let suffix = [
-                retryLabel,
+                stepLabel,
+                outcome.usedDeterministicCalculation ? "verified math" : nil,
                 outcome.usedVisionModel ? "vision-assisted" : nil,
                 errorCount > 0 ? "\(errorCount) error(s)" : nil,
                 warningCount > 0 ? "\(warningCount) warning(s)" : nil
@@ -865,7 +881,8 @@ final class AppState: ObservableObject {
             ocrAvailable: true,
             ocr: ocrResults,
             allowUserPaths: allowUserPaths,
-            instruction: lastPlanInstruction
+            instruction: lastPlanInstruction,
+            alreadyCalculated: lastPlanUsedCalcTool
         )
     }
 

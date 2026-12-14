@@ -1,10 +1,49 @@
+import CoreGraphics
 import Foundation
 
 enum PromptLibrary {
-    static func systemPrompt() -> String {
+    static func systemPrompt(for document: PDFDocumentInfo? = nil,
+                             instruction: String = "",
+                             agentMode: Bool = false,
+                             includeVisionTool: Bool = false,
+                             includeCalcTool: Bool = false) -> String {
         let template = load("planner_system") ?? fallbackSystemPrompt
-        return template.replacingOccurrences(of: "{{CATALOG}}",
-                                             with: OperationCatalog.catalogPromptTable())
+        let agentBlock: String
+        if agentMode {
+            var steps: [String] = [
+                "1. Review the row-grouped document content below. If a page is truncated or you need cell coordinates, call `read_page`."
+            ]
+            if includeVisionTool {
+                steps.append("2. If column alignment, handwriting, or layout is ambiguous on a scanned page, call `inspect_page_image`.")
+            }
+            let searchIndex = includeVisionTool ? 3 : 2
+            steps.append("\(searchIndex). Before emitting `replace_text` or `remove_text` on repeated numbers/strings (or whenever you are unsure of the exact verbatim text or row), call `search_document` to get exact matched strings and `[x0, y0, x1, y1]` boxes.")
+            if includeCalcTool {
+                steps.append("\(searchIndex + 1). Whenever totals, subtotals, taxes (CGST/SGST/IGST/VAT), discounts, round-off, or amount-in-words must change, call `calculate_totals` (and `format_amount` for any extra worded figure) FIRST, inspect the returned formatted values, and use those exact strings in your `replace_text` operations.")
+                steps.append("\(searchIndex + 2). Call `submit_plan` once ready. If `submit_plan` reports validation issues, inspect each error, fix the operation parameters, and call `submit_plan` again.")
+            } else {
+                steps.append("\(searchIndex + 1). Call `submit_plan` once ready. If `submit_plan` reports validation issues, fix them and call `submit_plan` again.")
+            }
+            agentBlock = """
+
+            Agent workflow (you have interactive tools — work step by step before finalizing):
+            \(steps.joined(separator: "\n"))
+            You may batch independent read/search/calc tool calls in a single turn. Do not return prose instead of calling `submit_plan`.
+
+            """
+        } else {
+            agentBlock = """
+
+            Output format:
+            Return a single raw JSON object (no markdown fences, no extra prose) matching:
+            {"schema_version":"1.0","document_type":"invoice | report | letter | form | other","summary":"one sentence describing the change","operations":[{"id":"operation-001","type":"..."}],"warnings":[],"limitations":[],"notes":[],"validation_required":true,"requires_review":true}
+
+            """
+        }
+        return template
+            .replacingOccurrences(of: "{{AGENT_INSTRUCTIONS}}", with: agentBlock)
+            .replacingOccurrences(of: "{{CATALOG}}",
+                                  with: OperationCatalog.catalogPromptTable(for: document, instruction: instruction))
     }
 
     static func explainSystemPrompt() -> String {
@@ -36,8 +75,10 @@ enum PromptLibrary {
 
     private static let fallbackSystemPrompt = """
     You are a local PDF modification planning assistant. Return only JSON with
-    schema_version, summary, operations, warnings, validation_required and requires_review.
+    schema_version, summary, operations, warnings, limitations, notes, validation_required and requires_review.
     Use only registered operations and never write code, paths or guesses.
+    {{AGENT_INSTRUCTIONS}}
+    {{CATALOG}}
     """
 
     private static let fallbackContextLength = 32_768
@@ -46,10 +87,100 @@ enum PromptLibrary {
     /// context window (falling back to 32k tokens when omitted by the backend).
     static func characterBudget(contextLength: Int? = nil) -> Int {
         let resolvedContext = (contextLength ?? 0) > 0 ? contextLength! : fallbackContextLength
-        let overheadTokens = 2_800
+        let overheadTokens = 3_200
         let responseHeadroom = min(8_192, max(2_048, resolvedContext / 8))
         let usableTokens = max(1_500, resolvedContext - responseHeadroom - overheadTokens)
         return min(80_000, max(4_500, usableTokens * 3))
+    }
+
+    // MARK: - Row-grouped OCR formatting
+
+    struct OCRVisualRow: Sendable {
+        let index: Int
+        let label: String
+        let cells: [OCRLine]
+        let unionRect: CGRect
+
+        func formatted(includeCoords: Bool = false) -> String {
+            let parts = cells.map { cell -> String in
+                let clean = cell.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard includeCoords else { return clean }
+                let box = String(format: "[%.0f,%.0f,%.0f,%.0f]",
+                                 cell.rect.minX, cell.rect.minY, cell.rect.maxX, cell.rect.maxY)
+                return "\(clean) \(box)"
+            }
+            let separator = parts.count > 1 ? " | " : ""
+            return "[\(label)] " + parts.joined(separator: separator)
+        }
+    }
+
+    /// Clusters OCR lines sharing a vertical midpoint band into left-to-right visual rows so tables
+    /// stay legible to the planner without wasting context on per-fragment floats.
+    static func groupOCRLinesIntoRows(_ lines: [OCRLine], page: Int) -> [OCRVisualRow] {
+        let nonEmpty = lines
+            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .sorted { lhs, rhs in
+                if abs(lhs.rect.midY - rhs.rect.midY) > 1.5 {
+                    return lhs.rect.midY < rhs.rect.midY
+                }
+                return lhs.rect.minX < rhs.rect.minX
+            }
+        guard !nonEmpty.isEmpty else { return [] }
+
+        var clusters: [(anchorY: Double, refHeight: Double, items: [OCRLine])] = []
+        for line in nonEmpty {
+            let midY = Double(line.rect.midY)
+            let height = max(4.0, Double(line.rect.height))
+            if var last = clusters.last {
+                let tolerance = max(4.5, min(last.refHeight, height) * 0.55)
+                if abs(midY - last.anchorY) <= tolerance {
+                    let count = Double(last.items.count)
+                    last.anchorY = (last.anchorY * count + midY) / (count + 1.0)
+                    last.refHeight = (last.refHeight * count + height) / (count + 1.0)
+                    last.items.append(line)
+                    clusters[clusters.count - 1] = last
+                    continue
+                }
+            }
+            clusters.append((anchorY: midY, refHeight: height, items: [line]))
+        }
+
+        return clusters.enumerated().map { offset, cluster in
+            let sortedCells = cluster.items.sorted { $0.rect.minX < $1.rect.minX }
+            let union = sortedCells.reduce(CGRect.null) { $0.union($1.rect) }
+            let label = String(format: "P%d-R%02d", page, offset + 1)
+            return OCRVisualRow(index: offset + 1, label: label, cells: sortedCells, unionRect: union)
+        }
+    }
+
+    static func formatFullPage(number: Int,
+                               document: PDFDocumentInfo,
+                               ocr: [Int: OCRPageResult],
+                               includeCoords: Bool = false) -> String {
+        guard let pageInfo = document.pages.first(where: { $0.number == number }) else {
+            return "Page \(number) does not exist (document has \(document.pageCount) page(s))."
+        }
+        var lines: [String] = []
+        var header = "Page \(pageInfo.number) of \(document.pageCount): \(pageInfo.classificationLabel), \(Int(pageInfo.width))×\(Int(pageInfo.height)) pt"
+        if pageInfo.rotation != 0 { header += ", rotation \(pageInfo.rotation)°" }
+        lines.append(header)
+
+        let nativeText = document.text(forPage: number).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !nativeText.isEmpty {
+            lines.append("--- Native text ---")
+            lines.append(nativeText)
+        }
+        if let ocrResult = ocr[number], !ocrResult.lines.isEmpty {
+            let conf = String(format: "%.2f", ocrResult.averageConfidence)
+            lines.append("--- OCR rows (\(ocrResult.engineDisplayName), confidence \(conf)) ---")
+            for row in groupOCRLinesIntoRows(ocrResult.lines, page: number) {
+                lines.append(row.formatted(includeCoords: includeCoords))
+            }
+        }
+        if lines.count == 1 {
+            lines.append("(No extracted text or cached OCR available for this page.)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: - Document context
@@ -57,7 +188,8 @@ enum PromptLibrary {
     static func documentContext(document: PDFDocumentInfo,
                                 ocr: [Int: OCRPageResult],
                                 instruction: String = "",
-                                characterBudget: Int = 12_000) -> String {
+                                characterBudget: Int = 12_000,
+                                includeCoords: Bool = false) -> String {
         var lines: [String] = []
         lines.append("DOCUMENT: \(URL(fileURLWithPath: document.path).lastPathComponent)")
         var summary = "Pages: \(document.pageCount) · Classification: \(document.classificationLabel) · Size: \(document.fileSizeLabel)"
@@ -83,24 +215,28 @@ enum PromptLibrary {
             lines.append("… \(document.pages.count - inventoryLimit) additional page(s) omitted from inventory.")
         }
 
-        // Prioritize pages mentioned in the user instruction or sharing distinctive
-        // query tokens, then distribute the remaining budget across all pages in order.
+        // Distribute the full character budget proportionally across pages (no low 3.2k hard cap
+        // that silently drops invoice totals on high-context models) while prioritizing pages
+        // explicitly referenced or sharing distinctive tokens with the instruction.
         let orderedPages = prioritizedPages(document: document, ocr: ocr, instruction: instruction)
         let pageCount = max(1, orderedPages.count)
-        let basePerPage = max(350, min(3_200, characterBudget / pageCount))
+        let totalBudget = max(1_200, characterBudget)
+        let basePerPage = max(1_000, totalBudget / pageCount)
 
         var chunks: [Int: [String]] = [:]
-        var remaining = max(600, characterBudget)
+        var remaining = totalBudget
         var omittedPages: [Int] = []
 
-        for entry in orderedPages {
+        for (idx, entry) in orderedPages.enumerated() {
             guard remaining > 160 else {
                 omittedPages.append(entry.page.number)
                 continue
             }
+            let pagesLeft = max(1, orderedPages.count - idx)
+            let fairShare = remaining / pagesLeft
             let allowance = entry.score > 0
-                ? min(remaining, max(basePerPage * 2, 2_400))
-                : min(remaining, basePerPage)
+                ? min(remaining, max(basePerPage * 2, fairShare))
+                : min(remaining, max(basePerPage, fairShare))
             var section: [String] = []
             var used = 0
 
@@ -108,25 +244,40 @@ enum PromptLibrary {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !nativeText.isEmpty {
                 let header = "--- Page \(entry.page.number) text ---"
-                let snippetLimit = max(80, allowance - header.count - 8)
+                let notice = "\n[Page \(entry.page.number) text truncated; call read_page(page: \(entry.page.number)) for full content.]"
+                let snippetLimit = max(80, allowance - header.count - notice.count - 8)
                 let snippet = String(nativeText.prefix(snippetLimit))
                 section.append(header)
-                section.append(snippet.count < nativeText.count ? snippet + "…" : snippet)
-                used += header.count + snippet.count
+                if snippet.count < nativeText.count {
+                    section.append(snippet + "…" + notice)
+                } else {
+                    section.append(snippet)
+                }
+                used += header.count + (section.last?.count ?? 0)
             }
 
             if let ocrResult = ocr[entry.page.number], !ocrResult.lines.isEmpty, used + 80 < allowance {
                 let conf = String(format: "%.2f", ocrResult.averageConfidence)
-                let header = "--- Page \(entry.page.number) OCR (\(ocrResult.engineDisplayName), confidence \(conf)) ---"
+                let header = "--- Page \(entry.page.number) OCR rows (\(ocrResult.engineDisplayName), confidence \(conf)) ---"
+                let notice = "[Page \(entry.page.number) OCR truncated; call read_page(page: \(entry.page.number)) for remaining rows.]"
                 section.append(header)
                 used += header.count
-                for line in ocrResult.lines {
-                    let rect = String(format: "[%.1f, %.1f, %.1f, %.1f]",
-                                      line.rect.minX, line.rect.minY, line.rect.maxX, line.rect.maxY)
-                    let row = "\(rect) \(line.text)"
-                    if used + row.count + 1 > allowance { break }
-                    section.append(row)
-                    used += row.count + 1
+                let rows = groupOCRLinesIntoRows(ocrResult.lines, page: entry.page.number)
+                var truncatedCount = 0
+                for (rowIdx, row) in rows.enumerated() {
+                    let rendered = row.formatted(includeCoords: includeCoords)
+                    let reserve = (rowIdx < rows.count - 1) ? notice.count + 2 : 0
+                    if used + rendered.count + 1 + reserve > allowance {
+                        truncatedCount = rows.count - rowIdx
+                        break
+                    }
+                    section.append(rendered)
+                    used += rendered.count + 1
+                }
+                if truncatedCount > 0 {
+                    let note = "[Page \(entry.page.number) OCR truncated (\(truncatedCount) row(s) omitted); call read_page(page: \(entry.page.number)) for full content.]"
+                    section.append(note)
+                    used += note.count + 1
                 }
             }
 
@@ -145,7 +296,7 @@ enum PromptLibrary {
         }
         if !omittedPages.isEmpty {
             let preview = omittedPages.sorted().prefix(15).map(String.init).joined(separator: ", ")
-            lines.append("[Context budget reached; remaining text omitted for page(s): \(preview)]")
+            lines.append("[Context budget reached; call read_page to inspect omitted page(s): \(preview)]")
         }
 
         if !document.formFields.isEmpty {
@@ -212,20 +363,24 @@ enum PromptLibrary {
                                document: PDFDocumentInfo,
                                ocr: [Int: OCRPageResult],
                                contextLength: Int? = nil,
-                               attachedVisionPages: [Int] = []) -> String {
+                               attachedVisionPages: [Int] = [],
+                               agentMode: Bool = false) -> String {
         let budget = characterBudget(contextLength: contextLength)
         var visionNote = ""
         if !attachedVisionPages.isEmpty {
             let list = attachedVisionPages.map(String.init).joined(separator: ", ")
-            visionNote = "\nATTACHED PAGE IMAGES: Low-confidence scanned page(s) \(list) are attached in order for visual reading only; still return valid JSON operations.\n"
+            visionNote = "\nATTACHED PAGE IMAGES: Rendered image(s) for page(s) \(list) are attached in order for visual verification alongside the extracted text.\n"
         }
+        let closing = agentMode
+            ? "Use the available tools to inspect any repeated targets or compute totals deterministically, then call `submit_plan`."
+            : "Produce the complete modification plan as a single raw JSON object (only registry operations, no paths, no code)."
         return """
         USER INSTRUCTION:
         \(instruction)
         \(visionNote)
         \(documentContext(document: document, ocr: ocr, instruction: instruction, characterBudget: budget))
 
-        Produce the modification plan JSON now. Remember: only JSON, only registry operations, no paths, no code.
+        \(closing)
         """
     }
 
@@ -241,21 +396,34 @@ enum PromptLibrary {
         """
     }
 
+    /// Concise validation repair message used in multi-turn conversations where the original
+    /// instruction and previous assistant reply are already present in earlier message slots.
     static func retryPrompt(original: String,
                             previousResponse: String,
-                            issues: [PlanIssue]) -> String {
+                            issues: [PlanIssue],
+                            includeContextEcho: Bool = false) -> String {
         let issueList = issues.prefix(12).map { "• \($0.message)" }.joined(separator: "\n")
+        if includeContextEcho {
+            return """
+            Your previous plan has validation issues:
+
+            \(issueList)
+
+            Previous response:
+            \(previousResponse.prefix(2000))
+
+            Original instruction:
+            \(original.prefix(1500))
+
+            Fix every issue above and return the complete corrected plan as a single raw JSON object.
+            """
+        }
         return """
-        Your previous plan could not be executed:
+        Your previous plan has validation issues:
 
         \(issueList)
 
-        Previous response:
-        \(previousResponse.prefix(3000))
-
-        Fix every error and return the complete corrected plan as JSON only.
-        Original instruction:
-        \(original.prefix(2000))
+        Fix every issue above and return the complete corrected plan as a single raw JSON object (no markdown fences or commentary).
         """
     }
 
@@ -267,14 +435,8 @@ enum PromptLibrary {
 
         Problem: \(reason.prefix(400))
 
-        Return ONLY a single raw JSON object (no markdown fences, no commentary, no thinking text) matching:
-        {"schema_version":"1.0","summary":"...","operations":[{"id":"op-1","type":"..."}],"warnings":[],"validation_required":true,"requires_review":true}
-
-        Previous response excerpt:
-        \(previousResponse.prefix(1500))
-
-        Original instruction:
-        \(original.prefix(2000))
+        Return ONLY a single raw JSON object (no markdown fences or commentary) matching:
+        {"schema_version":"1.0","summary":"...","operations":[{"id":"operation-001","type":"..."}],"warnings":[],"limitations":[],"notes":[],"validation_required":true,"requires_review":true}
         """
     }
 }

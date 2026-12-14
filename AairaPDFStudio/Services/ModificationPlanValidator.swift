@@ -16,7 +16,8 @@ enum ModificationPlanValidator {
                          ocrAvailable: Bool,
                          ocr: [Int: OCRPageResult] = [:],
                          allowUserPaths: Bool = false,
-                         instruction: String = "") -> [PlanIssue] {
+                         instruction: String = "",
+                         alreadyCalculated: Bool = false) -> [PlanIssue] {
         var issues: [PlanIssue] = []
 
         if plan.operations.isEmpty {
@@ -102,7 +103,7 @@ enum ModificationPlanValidator {
             ))
         }
 
-        if missingDeterministicCalculation(plan: plan, instruction: instruction) {
+        if !alreadyCalculated && missingDeterministicCalculation(plan: plan, instruction: instruction) {
             issues.append(.init(
                 severity: .warning,
                 message: "Your instruction asks to recalculate prices, taxes, or totals, but the plan omits recalculate_totals. Double-check any numbers because model arithmetic can be inaccurate.",
