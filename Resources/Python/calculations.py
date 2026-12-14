@@ -6,7 +6,7 @@ structure, but every number that reaches a document is produced here.
 
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_HALF_UP, ROUND_HALF_EVEN, ROUND_DOWN, getcontext
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP, getcontext
 
 getcontext().prec = 28
 
@@ -22,23 +22,40 @@ ONES = ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nin
 TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
 
 
-def money(value) -> Decimal:
-    """Convert a value to a 2-decimal Decimal (never float arithmetic)."""
+def _to_decimal(value, default: str = "0") -> Decimal:
     if isinstance(value, Decimal):
-        decimal_value = value
-    else:
-        decimal_value = Decimal(str(value if value is not None else "0"))
-    return decimal_value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return value
+    if value is None:
+        return Decimal(default)
+    raw = str(value).strip().replace(",", "")
+    if not raw:
+        return Decimal(default)
+    try:
+        return Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid numeric value: {value!r}") from exc
+
+
+def _resolve_rounding(mode: str = "half_up"):
+    key = (mode or "half_up").lower()
+    if key not in ROUNDING_MODES:
+        raise ValueError(f"Unsupported rounding_mode {mode!r}; expected one of {sorted(ROUNDING_MODES)}")
+    return ROUNDING_MODES[key]
+
+
+def money(value, mode: str = "half_up") -> Decimal:
+    """Convert a value to a 2-decimal Decimal using the requested rounding mode."""
+    return _to_decimal(value).quantize(Decimal("0.01"), rounding=_resolve_rounding(mode))
 
 
 def _round(value: Decimal, mode: str = "half_up", places: int = 2) -> Decimal:
     quant = Decimal(1).scaleb(-places)
-    return value.quantize(quant, rounding=ROUNDING_MODES.get(mode, ROUND_HALF_UP))
+    return value.quantize(quant, rounding=_resolve_rounding(mode))
 
 
-def format_indian(amount) -> str:
+def format_indian(amount, mode: str = "half_up") -> str:
     """Format with Indian digit grouping, e.g. 130915.25 -> 1,30,915.25."""
-    value = money(amount)
+    value = money(amount, mode=mode)
     sign = "-" if value < 0 else ""
     integer, _, fraction = f"{abs(value):.2f}".partition(".")
     if len(integer) > 3:
@@ -53,8 +70,8 @@ def format_indian(amount) -> str:
     return f"{sign}{integer}.{fraction}"
 
 
-def format_international(amount) -> str:
-    value = money(amount)
+def format_international(amount, mode: str = "half_up") -> str:
+    value = money(amount, mode=mode)
     sign = "-" if value < 0 else ""
     integer, _, fraction = f"{abs(value):.2f}".partition(".")
     grouped = f"{int(integer):,}"
@@ -109,7 +126,7 @@ def integer_to_words_international(number: int) -> str:
 
 
 CURRENCIES = {
-    "INR": (("rupee", "rupees"), ("paise", "paise"), "indian"),
+    "INR": (("rupee", "rupees"), ("paisa", "paise"), "indian"),
     "USD": (("dollar", "dollars"), ("cent", "cents"), "international"),
     "EUR": (("euro", "euros"), ("cent", "cents"), "international"),
     "GBP": (("pound", "pounds"), ("penny", "pence"), "international"),
@@ -118,8 +135,8 @@ CURRENCIES = {
 
 
 def amount_in_words(amount, currency: str = "INR", system: str | None = None,
-                    include_paise: bool = True) -> str:
-    value = money(amount)
+                    include_paise: bool = True, mode: str = "half_up") -> str:
+    value = money(amount, mode=mode)
     negative = value < 0
     value = abs(value)
     integer = int(value)
@@ -142,108 +159,197 @@ def amount_in_words(amount, currency: str = "INR", system: str | None = None,
     return f"{text} only"
 
 
+def _tax_breakup(tax: Decimal, mode: str, rounding_mode: str = "half_up") -> dict:
+    """Split a rounded tax total cleanly so components always sum to ``total``."""
+    rounded_tax = _round(tax, rounding_mode, 2)
+    if mode == "cgst_sgst":
+        cgst = _round(rounded_tax / Decimal("2"), rounding_mode, 2)
+        sgst = _round(rounded_tax - cgst, rounding_mode, 2)
+        return {"cgst": str(cgst), "sgst": str(sgst), "total": str(rounded_tax)}
+    if mode == "igst":
+        return {"igst": str(rounded_tax), "total": str(rounded_tax)}
+    if mode == "vat":
+        return {"vat": str(rounded_tax), "total": str(rounded_tax)}
+    return {"total": str(rounded_tax)}
+
+
 def calculate_document(payload: dict) -> dict:
     """Calculate line items, taxes and totals deterministically.
 
     payload = {
       "items": [{"description", "quantity", "unit_price", "discount_percent",
-                 "discount_amount", "tax_rate"}],
-      "tax_mode": "cgst_sgst" | "igst" | "none",
+                 "discount_amount", "tax_rate", "page"}],
+      "tax_mode": "cgst_sgst" | "igst" | "vat" | "none",
       "rounding": "line" | "total",
-      "round_off": true,
-      "currency": "INR"
+      "rounding_mode": "half_up" | "half_even" | "down",
+      "round_off": false,
+      "round_to": 1,
+      "currency": "INR",
+      "expected_total": optional
     }
     """
     items = payload.get("items") or payload.get("lines") or []
     if not isinstance(items, list):
         raise ValueError("'items' must be a list")
+
     tax_mode = (payload.get("tax_mode") or "cgst_sgst").lower()
+    if tax_mode not in ("cgst_sgst", "igst", "vat", "none"):
+        raise ValueError(f"Unsupported tax_mode: {tax_mode!r}")
+
     rounding_scope = (payload.get("rounding") or "line").lower()
+    if rounding_scope not in ("line", "total"):
+        raise ValueError(f"Unsupported rounding scope: {rounding_scope!r}")
+
+    rounding_mode = (payload.get("rounding_mode") or "half_up").lower()
+    rounding_const = _resolve_rounding(rounding_mode)
+
     round_off_enabled = bool(payload.get("round_off", False))
-    currency = payload.get("currency", "INR")
+    currency = (payload.get("currency") or "INR").upper()
 
     lines = []
-    subtotal = Decimal("0")
-    discount_total = Decimal("0")
-    tax_total = Decimal("0")
+    subtotal_acc = Decimal("0")
+    discount_acc = Decimal("0")
+    tax_acc = Decimal("0")
+    taxable_by_rate: dict[str, Decimal] = {}
+    tax_by_rate_acc: dict[str, Decimal] = {}
+    page_subtotals: dict[str, Decimal] = {}
 
     for index, item in enumerate(items, start=1):
-        quantity = Decimal(str(item.get("quantity", 1)))
-        unit_price = money(item.get("unit_price", 0))
-        gross = money(quantity * unit_price)
-        discount = Decimal("0")
-        if item.get("discount_amount") is not None:
-            discount = money(item["discount_amount"])
-        elif item.get("discount_percent") is not None:
-            discount = money(gross * Decimal(str(item["discount_percent"])) / Decimal("100"))
-        taxable = _round(gross - discount, "half_up", 2)
-        rate = Decimal(str(item.get("tax_rate", 0)))
-        tax = _round(taxable * rate / Decimal("100"), "half_up", 2)
+        quantity = _to_decimal(item.get("quantity", 1))
+        raw_unit_price = _to_decimal(item.get("unit_price", 0))
+        rate = Decimal("0") if tax_mode == "none" else _to_decimal(item.get("tax_rate", 0))
+        rate_key = format(rate.normalize(), "f") if rate != 0 else "0"
+
         if rounding_scope == "line":
-            total = _round(taxable + tax, "half_up", 2)
+            unit_price = _round(raw_unit_price, rounding_mode, 2)
+            gross = _round(quantity * unit_price, rounding_mode, 2)
+            if item.get("discount_amount") is not None:
+                discount = _round(_to_decimal(item["discount_amount"]), rounding_mode, 2)
+            elif item.get("discount_percent") is not None:
+                discount = _round(gross * _to_decimal(item["discount_percent"]) / Decimal("100"),
+                                  rounding_mode, 2)
+            else:
+                discount = Decimal("0.00")
+            taxable = _round(gross - discount, rounding_mode, 2)
+            tax = _round(taxable * rate / Decimal("100"), rounding_mode, 2)
+            line_total = _round(taxable + tax, rounding_mode, 2)
+            unit_price_display = str(unit_price)
         else:
-            total = taxable + tax
-        subtotal += taxable
-        discount_total += discount
-        tax_total += tax
-        lines.append({
+            # Defer 2-decimal rounding until the document/rate aggregation step.
+            gross = quantity * raw_unit_price
+            if item.get("discount_amount") is not None:
+                discount = _to_decimal(item["discount_amount"])
+            elif item.get("discount_percent") is not None:
+                discount = gross * _to_decimal(item["discount_percent"]) / Decimal("100")
+            else:
+                discount = Decimal("0")
+            taxable = gross - discount
+            tax = taxable * rate / Decimal("100")
+            line_total = taxable + tax
+            unit_price_display = format(raw_unit_price.normalize(), "f") if raw_unit_price != 0 else "0.00"
+
+        subtotal_acc += taxable
+        discount_acc += discount
+        tax_acc += tax
+        taxable_by_rate[rate_key] = taxable_by_rate.get(rate_key, Decimal("0")) + taxable
+        tax_by_rate_acc[rate_key] = tax_by_rate_acc.get(rate_key, Decimal("0")) + tax
+
+        if item.get("page") is not None:
+            page_key = str(item["page"])
+            page_subtotals[page_key] = page_subtotals.get(page_key, Decimal("0")) + taxable
+
+        entry = {
             "line": index,
             "description": item.get("description", f"Item {index}"),
-            "quantity": str(quantity.normalize()),
-            "unit_price": str(unit_price),
-            "gross": str(gross),
-            "discount": str(discount),
-            "taxable": str(taxable),
-            "tax_rate": str(rate.normalize()),
-            "tax": str(tax),
-            "total": str(_round(total, "half_up", 2)),
-            "tax_breakup": _tax_breakup(tax, tax_mode),
-        })
+            "quantity": format(quantity.normalize(), "f") if quantity != 0 else "0",
+            "unit_price": unit_price_display,
+            "gross": str(_round(gross, rounding_mode, 2)),
+            "discount": str(_round(discount, rounding_mode, 2)),
+            "taxable": str(_round(taxable, rounding_mode, 2)),
+            "tax_rate": rate_key,
+            "tax": str(_round(tax, rounding_mode, 2)),
+            "total": str(_round(line_total, rounding_mode, 2)),
+            "tax_breakup": _tax_breakup(tax, tax_mode, rounding_mode),
+        }
+        if item.get("page") is not None:
+            entry["page"] = int(item["page"])
+        lines.append(entry)
 
-    subtotal = _round(subtotal, "half_up", 2)
-    tax_total = _round(tax_total, "half_up", 2)
-    grand_total_raw = _round(subtotal + tax_total, "half_up", 2)
-    round_off = Decimal("0")
+    subtotal = _round(subtotal_acc, rounding_mode, 2)
+    discount_total = _round(discount_acc, rounding_mode, 2)
+    tax_by_rate = {}
+    for rate_key in sorted(taxable_by_rate, key=Decimal):
+        bucket_taxable = _round(taxable_by_rate[rate_key], rounding_mode, 2)
+        if rounding_scope == "total":
+            bucket_tax = _round(taxable_by_rate[rate_key] * Decimal(rate_key) / Decimal("100"),
+                                rounding_mode, 2)
+        else:
+            bucket_tax = _round(tax_by_rate_acc[rate_key], rounding_mode, 2)
+        tax_by_rate[rate_key] = {
+            "taxable": str(bucket_taxable),
+            **_tax_breakup(bucket_tax, tax_mode, rounding_mode),
+        }
+
+    tax_total = _round(tax_acc, rounding_mode, 2)
+    grand_total_raw = _round(subtotal + tax_total, rounding_mode, 2)
+    round_off = Decimal("0.00")
     grand_total = grand_total_raw
     if round_off_enabled:
-        nearest = Decimal(str(payload.get("round_to", 1)))
-        grand_total = (grand_total_raw / nearest).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * nearest
-        round_off = _round(grand_total - grand_total_raw, "half_up", 2)
+        nearest = _to_decimal(payload.get("round_to", 1))
+        if nearest <= 0:
+            raise ValueError("'round_to' must be positive")
+        grand_total = _round((grand_total_raw / nearest).quantize(Decimal("1"), rounding=rounding_const) * nearest,
+                             rounding_mode, 2)
+        round_off = _round(grand_total - grand_total_raw, rounding_mode, 2)
 
-    return {
+    breakup = _tax_breakup(tax_total, tax_mode, rounding_mode)
+    system = payload.get("system")
+    use_indian = (system == "indian") if system else (currency == "INR")
+
+    result = {
         "currency": currency,
         "tax_mode": tax_mode,
         "rounding": rounding_scope,
+        "rounding_mode": rounding_mode,
         "lines": lines,
         "subtotal": str(subtotal),
         "discount_total": str(discount_total),
         "tax_total": str(tax_total),
-        "tax_breakup": _tax_breakup(tax_total, tax_mode),
+        "tax_breakup": breakup,
+        "tax_by_rate": tax_by_rate,
         "round_off": str(round_off),
-        "grand_total": str(_round(grand_total, "half_up", 2)),
-        "grand_total_formatted": format_indian(grand_total) if currency == "INR"
-        else format_international(grand_total),
-        "amount_in_words": amount_in_words(grand_total, currency),
-        "reconciles": _round(subtotal + tax_total + round_off, "half_up", 2)
-        == _round(grand_total, "half_up", 2),
+        "grand_total": str(grand_total),
+        "grand_total_formatted": (format_indian(grand_total, mode=rounding_mode) if use_indian
+                                  else format_international(grand_total, mode=rounding_mode)),
+        "amount_in_words": amount_in_words(grand_total, currency, system=system, mode=rounding_mode),
+        "reconciles": _round(subtotal + tax_total + round_off, rounding_mode, 2) == grand_total,
     }
+    if page_subtotals:
+        rounded_pages = {k: str(_round(v, rounding_mode, 2)) for k, v in sorted(page_subtotals.items(), key=lambda kv: int(kv[0]))}
+        result["page_subtotals"] = rounded_pages
+    if payload.get("expected_total") is not None:
+        check = reconcile([grand_total], payload["expected_total"], mode=rounding_mode)
+        result["expected_reconciliation"] = check
+        result["reconciles"] = result["reconciles"] and check["matches"]
+    return result
 
 
-def _tax_breakup(tax: Decimal, mode: str) -> dict:
-    if mode == "cgst_sgst":
-        half = _round(tax / Decimal("2"), "half_up", 2)
-        return {"cgst": str(half), "sgst": str(half), "total": str(tax)}
-    if mode == "igst":
-        return {"igst": str(tax), "total": str(tax)}
-    return {"total": str(tax)}
-
-
-def reconcile(values: list, expected) -> dict:
-    total = sum((money(v) for v in values), Decimal("0"))
-    difference = money(total - money(expected))
+def reconcile(values: list, expected, mode: str = "half_up") -> dict:
+    total = sum((_to_decimal(v) for v in values), Decimal("0"))
+    rounded_total = money(total, mode=mode)
+    rounded_expected = money(expected, mode=mode)
+    difference = _round(rounded_total - rounded_expected, mode, 2)
     return {
-        "sum": str(money(total)),
-        "expected": str(money(expected)),
+        "sum": str(rounded_total),
+        "expected": str(rounded_expected),
         "difference": str(difference),
         "matches": difference == Decimal("0.00"),
     }
+
+
+def reconcile_pages(page_totals: dict[int | str, str | int | float | Decimal], expected,
+                    mode: str = "half_up") -> dict:
+    """Verify that per-page subtotals sum cleanly to a document expected total."""
+    summary = reconcile(list(page_totals.values()), expected, mode=mode)
+    summary["pages"] = {str(k): str(money(v, mode=mode)) for k, v in page_totals.items()}
+    return summary

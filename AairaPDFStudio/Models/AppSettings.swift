@@ -29,6 +29,25 @@ enum LogLevel: String, Codable, Sendable {
     }
 }
 
+private final class CachedTimeFormatter: @unchecked Sendable {
+    static let shared = CachedTimeFormatter()
+    private let lock = NSLock()
+    private let formatter: DateFormatter
+
+    private init() {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss.SSS"
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        formatter = fmt
+    }
+
+    func string(from date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return formatter.string(from: date)
+    }
+}
+
 struct ProcessingLogEntry: Identifiable, Hashable, Sendable {
     let id = UUID()
     let date: Date
@@ -38,9 +57,30 @@ struct ProcessingLogEntry: Identifiable, Hashable, Sendable {
     let duration: Double?
 
     var formattedTime: String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter.string(from: date)
+        CachedTimeFormatter.shared.string(from: date)
+    }
+}
+
+struct OCRPreprocessOptions: Codable, Equatable, Hashable, Sendable {
+    var enabled: Bool = false
+    var grayscale: Bool = false
+    var contrast: Bool = true
+    var denoise: Bool = false
+    var deskew: Bool = true
+
+    var asJSONValue: JSONValue? {
+        guard enabled else { return nil }
+        return .object([
+            "grayscale": .bool(grayscale),
+            "contrast": .bool(contrast),
+            "denoise": .bool(denoise),
+            "deskew": .bool(deskew)
+        ])
+    }
+
+    var cacheKey: String {
+        guard enabled else { return "raw" }
+        return "g\(grayscale ? 1 : 0)c\(contrast ? 1 : 0)d\(denoise ? 1 : 0)k\(deskew ? 1 : 0)"
     }
 }
 
@@ -50,20 +90,52 @@ struct AppSettings: Codable, Equatable, Sendable {
 
     // PDF processing
     var pythonExecutable: String = ""
+    var pythonVirtualEnv: String = ""
     var preferredOCREngine: String = "vision"      // vision | tesseract
     var ocrLanguages: [String] = ["en-US"]
     var ocrDPI: Int = 300
+    var ocrPreprocess = OCRPreprocessOptions()
     var renderDPI: Int = 120
     var outputQuality: Int = 92
     var compressionLevel: String = "lossless"
     var maxConcurrentTasks: Int = 2
 
-    // Storage
+    // Storage & privacy
     var workingDirectory: String = ""
     var tempRetentionDays: Int = 7
     var recordHistory: Bool = true
     var localOnlyNetworking: Bool = true
     var storeDocumentTextInLogs: Bool = false
+
+    // Safety limits
     var maxPDFSizeMB: Int = 250
     var maxPageCount: Int = 500
+    var maxImageMegapixels: Int = 100
+    var maxDecompressedMB: Int = 512
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ai = (try? c.decode(AIConfig.self, forKey: .ai)) ?? AIConfig()
+        pythonExecutable = (try? c.decode(String.self, forKey: .pythonExecutable)) ?? ""
+        pythonVirtualEnv = (try? c.decode(String.self, forKey: .pythonVirtualEnv)) ?? ""
+        preferredOCREngine = (try? c.decode(String.self, forKey: .preferredOCREngine)) ?? "vision"
+        ocrLanguages = (try? c.decode([String].self, forKey: .ocrLanguages)) ?? ["en-US"]
+        ocrDPI = (try? c.decode(Int.self, forKey: .ocrDPI)) ?? 300
+        ocrPreprocess = (try? c.decode(OCRPreprocessOptions.self, forKey: .ocrPreprocess)) ?? OCRPreprocessOptions()
+        renderDPI = (try? c.decode(Int.self, forKey: .renderDPI)) ?? 120
+        outputQuality = (try? c.decode(Int.self, forKey: .outputQuality)) ?? 92
+        compressionLevel = (try? c.decode(String.self, forKey: .compressionLevel)) ?? "lossless"
+        maxConcurrentTasks = (try? c.decode(Int.self, forKey: .maxConcurrentTasks)) ?? 2
+        workingDirectory = (try? c.decode(String.self, forKey: .workingDirectory)) ?? ""
+        tempRetentionDays = (try? c.decode(Int.self, forKey: .tempRetentionDays)) ?? 7
+        recordHistory = (try? c.decode(Bool.self, forKey: .recordHistory)) ?? true
+        localOnlyNetworking = (try? c.decode(Bool.self, forKey: .localOnlyNetworking)) ?? true
+        storeDocumentTextInLogs = (try? c.decode(Bool.self, forKey: .storeDocumentTextInLogs)) ?? false
+        maxPDFSizeMB = (try? c.decode(Int.self, forKey: .maxPDFSizeMB)) ?? 250
+        maxPageCount = (try? c.decode(Int.self, forKey: .maxPageCount)) ?? 500
+        maxImageMegapixels = (try? c.decode(Int.self, forKey: .maxImageMegapixels)) ?? 100
+        maxDecompressedMB = (try? c.decode(Int.self, forKey: .maxDecompressedMB)) ?? 512
+    }
 }

@@ -1,9 +1,10 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// Command-line execution path used for automated verification and CI.
-/// It drives exactly the same services as the UI: inspect → OCR → plan →
-/// validate → execute → verify → export.
+/// Drives the same services as the UI: inspect → OCR → plan → validate →
+/// execute → verify → export.
 @MainActor
 enum HeadlessRunner {
     static var isHeadless: Bool {
@@ -50,6 +51,7 @@ enum HeadlessRunner {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let line = "[aaira \(formatter.string(from: Date()))] \(message)\n"
         FileHandle.standardError.write(Data(line.utf8))
+        fflush(stderr)
     }
 
     static func run() async -> Int32 {
@@ -81,6 +83,7 @@ enum HeadlessRunner {
         trace("inspection finished: \(state.documentInfo?.pageCount ?? -1) pages, ocr=\(state.ocrResults.count)")
         guard let info = state.documentInfo else {
             writeJSON(["ok": false,
+                       "stage": "inspection",
                        "error": state.errorMessage ?? "The document could not be inspected.",
                        "logs": logLines(state)])
             return 70
@@ -104,48 +107,65 @@ enum HeadlessRunner {
                        "logs": logLines(state)])
             return 71
         }
-        let blockingIssues = state.planIssues.filter { $0.severity == .error }
-            .map(\.message)
+        let blockingIssues = state.planIssues.filter { $0.severity == .error }.map(\.message)
         guard blockingIssues.isEmpty else {
-            writeJSON(["ok": false, "stage": "validation", "errors": blockingIssues,
-                       "plan": planJSON(plan), "logs": logLines(state)])
+            writeJSON(["ok": false,
+                       "stage": "validation",
+                       "errors": blockingIssues,
+                       "plan": planJSON(plan),
+                       "logs": logLines(state)])
             return 72
         }
 
         trace("applying plan")
         await state.applyPlan()
-        trace("apply finished: \(state.executionResult?.verification?.status ?? "none")") 
+        trace("apply finished: \(state.executionResult?.verification?.status ?? "none")")
         guard let result = state.executionResult else {
-            writeJSON(["ok": false, "stage": "execution",
+            writeJSON(["ok": false,
+                       "stage": "execution",
                        "error": state.errorMessage ?? "Execution failed.",
-                       "plan": planJSON(plan), "logs": logLines(state)])
+                       "plan": planJSON(plan),
+                       "logs": logLines(state)])
             return 73
         }
 
-        var exportedPath = result.outputURL.path
-        if let output = options.output {
+        let passed = result.verification?.passed ?? false
+        var exportedPath: String = result.outputURL.path
+        if passed, let output = options.output {
             let destination = URL(fileURLWithPath: output).standardizedFileURL
+            if destination == sourceURL {
+                writeJSON(["ok": false,
+                           "stage": "export",
+                           "error": "Refusing to overwrite the original source PDF.",
+                           "logs": logLines(state)])
+                return 74
+            }
             do {
-                try? FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
-                                                         withIntermediateDirectories: true)
+                try? FileManager.default.createDirectory(
+                    at: destination.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
                 if FileManager.default.fileExists(atPath: destination.path) {
                     try FileManager.default.removeItem(at: destination)
                 }
                 try FileManager.default.copyItem(at: result.outputURL, to: destination)
                 exportedPath = destination.path
             } catch {
-                writeJSON(["ok": false, "stage": "export", "error": error.localizedDescription,
+                writeJSON(["ok": false,
+                           "stage": "export",
+                           "error": error.localizedDescription,
                            "logs": logLines(state)])
                 return 74
             }
         }
 
         let summary: [String: Any] = [
-            "ok": true,
-            "stage": "complete",
+            "ok": passed,
+            "stage": passed ? "complete" : "verification",
             "source": sourceURL.path,
             "source_sha256": info.sha256,
             "output": exportedPath,
+            "exported": passed && options.output != nil,
             "output_sha256": result.outputSHA256,
             "output_size": result.outputSize,
             "page_count": result.pageCount,
@@ -158,22 +178,26 @@ enum HeadlessRunner {
                 ["id": $0.id ?? "", "type": $0.type ?? "",
                  "status": $0.status ?? "", "message": $0.message ?? ""]
             },
+            "side_outputs": result.sideOutputs.map(\.path),
             "plan": planJSON(plan),
             "model": state.settings.ai.reasoningModel,
             "duration_seconds": result.duration,
             "ocr_pages": state.ocrResults.keys.sorted()
         ]
 
-        let data = try? JSONSerialization.data(withJSONObject: summary,
-                                               options: options.pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys])
-        if let data { FileHandle.standardOutput.write(data); print("") }
-
+        let data = try? JSONSerialization.data(
+            withJSONObject: summary,
+            options: options.pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        )
+        if let data {
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data("\n".utf8))
+            fflush(stdout)
+        }
         if let reportPath = options.report {
-            try? data?.write(to: URL(fileURLWithPath: reportPath))
+            try? data?.write(to: URL(fileURLWithPath: reportPath), options: .atomic)
         }
 
-        let passed = result.verification?.status == "passed"
-            || result.verification?.status == "warning"
         return passed ? 0 : 75
     }
 
@@ -183,9 +207,7 @@ enum HeadlessRunner {
             if let pages = operation.pages { dictionary["pages"] = pages.displayLabel }
             if let page = operation.page { dictionary["page"] = page }
             if let target = operation.targetText { dictionary["target_text"] = target }
-            if let replacement = operation.replacementText {
-                dictionary["replacement_text"] = replacement
-            }
+            if let replacement = operation.replacementText { dictionary["replacement_text"] = replacement }
             if let text = operation.text { dictionary["text"] = text }
             return dictionary
         }
@@ -196,10 +218,10 @@ enum HeadlessRunner {
     }
 
     private static func writeJSON(_ object: [String: Any]) {
-        if let data = try? JSONSerialization.data(withJSONObject: object,
-                                                  options: [.sortedKeys]) {
+        if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
             FileHandle.standardOutput.write(data)
-            print("")
+            FileHandle.standardOutput.write(Data("\n".utf8))
+            fflush(stdout)
         }
     }
 }

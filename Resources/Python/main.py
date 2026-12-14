@@ -7,9 +7,10 @@ must live inside the job workspace created by the Swift application.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import shutil
+import subprocess
 import sys
 import time
 import traceback
@@ -17,12 +18,14 @@ from pathlib import Path
 
 import pymupdf
 
-from common import (EngineError, find_tool, log, normalize_whitespace, resolve_pages,
-                    sanitize_path, sha256_file, write_json_response)
+from common import (EngineError, MAX_PAGE_COUNT_DEFAULT, MAX_PDF_BYTES_DEFAULT,
+                    check_disk_space, emit_progress, find_tool, log, resolve_pages,
+                    sanitize_path, sha256_file, validate_pdf_size, write_json_response)
 from compare_pdf import compare_documents, render_pages
-from inspect_pdf import inspect_document, text_pages
+from inspect_pdf import _permissions, _signature_info, inspect_document, text_pages
 from ocr_engine import locate_text, ocr_available, ocr_page_text
-from operations import catalog, execute_operation
+from operations import OPERATIONS, catalog, execute_operation
+from schemas import validate_plan_payload
 from validate_pdf import validate_document
 
 
@@ -45,17 +48,23 @@ def _doctor() -> dict:
         version = None
         if path:
             try:
-                flag = "-version" if name in ("gs", "magick") else "--version"
-                import subprocess
+                if name in ("gs", "magick"):
+                    flag = "-version"
+                elif name in ("pdfinfo", "pdftotext", "pdfimages", "pdffonts", "pdftoppm", "pdftocairo", "pdfsig", "mutool"):
+                    flag = "-v"
+                else:
+                    flag = "--version"
                 proc = subprocess.run([path, flag], capture_output=True, timeout=20)
-                text = (proc.stdout or b"").decode("utf-8", "replace")
+                raw_out = proc.stdout if proc.stdout.strip() else proc.stderr
+                text = (raw_out or b"").decode("utf-8", "replace")
                 version = text.splitlines()[0].strip() if text.strip() else None
             except Exception:
                 version = None
         tools[name] = {"available": bool(path), "path": path, "version": version}
     packages = {}
     for module in ("pymupdf", "pikepdf", "pypdf", "pdfplumber", "PIL", "numpy",
-                   "reportlab", "pydantic", "jsonschema", "num2words", "fontTools"):
+                   "reportlab", "pydantic", "jsonschema", "num2words", "fontTools",
+                   "cv2", "pytesseract", "skimage"):
         try:
             imported = __import__(module)
             packages[module] = getattr(imported, "__version__", "installed")
@@ -73,110 +82,211 @@ def _doctor() -> dict:
 def _execute(request: dict) -> dict:
     source = sanitize_path(request["pdf"])
     if not source.is_file():
-        raise EngineError(f"Source PDF not found: {source}", "file_not_found")
+        raise EngineError(f"Source PDF not found: {source.name}", "file_not_found")
+    args = request.get("args") or {}
+    max_pdf_bytes = int(args.get("max_pdf_bytes") or MAX_PDF_BYTES_DEFAULT)
+    max_page_count = int(args.get("max_page_count") or MAX_PAGE_COUNT_DEFAULT)
+    validate_pdf_size(source, max_pdf_bytes)
+
     output = request.get("output")
     output_path = sanitize_path(output) if output else None
     if output_path and output_path == source:
         raise EngineError("Refusing to overwrite the original PDF", "invalid_output")
 
-    args = request.get("args") or {}
     operations = args.get("operations") or []
     if not operations:
         raise EngineError("No operations supplied", "invalid_operation")
-    job_dir = args.get("job_dir") or str(source.parent / "workspace")
-    os.makedirs(job_dir, exist_ok=True)
 
-    doc = pymupdf.open(source)
-    if doc.needs_pass:
-        raise EngineError("Cannot modify an encrypted PDF", "encrypted_document")
+    job_dir = sanitize_path(args.get("job_dir") or str(source.parent / "workspace"))
+    check_disk_space(job_dir)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    source_sha = sha256_file(source)
 
-    context = {
-        "job_dir": job_dir,
-        "source_path": str(source),
-        "ocr_language": args.get("ocr_language", "eng"),
-        "save_options": {"garbage": 3, "deflate": True},
-    }
-
-    results = []
-    outputs = []
-    expected = {"page_count": doc.page_count}
-    absent_text = []
-    present_text = []
-    rotations = {}
-
-    for index, operation in enumerate(operations):
-        op_id = operation.get("id") or f"operation-{index + 1:03d}"
-        try:
-            result = execute_operation(doc, operation, context)
-        except EngineError:
-            raise
-        except Exception as exc:  # unexpected engine error
-            raise EngineError(f"Operation {op_id} failed: {exc}", "operation_failed",
-                              {"operation": op_id, "type": operation.get("type")}) from exc
-        result["id"] = op_id
-        results.append(result)
-        outputs.extend(result.get("outputs", []))
-
-        op_type = operation.get("type")
-        if op_type == "remove_text" and operation.get("target_text"):
-            absent_text.append({
-                "text": operation["target_text"],
-                "pages": result.get("pages") or operation.get("pages") or "all",
-            })
-        if op_type in ("add_page_numbers", "add_watermark", "add_header_footer"):
-            if op_type == "add_watermark" and operation.get("text"):
-                present_text.append({"text": operation["text"],
-                                     "pages": result.get("pages") or "all"})
-        if op_type == "rotate_pages":
-            angle = int(operation.get("angle", 90)) % 360
-            pages = result.get("pages") or []
-            for page in pages:
-                rotations[str(page)] = angle
-        if op_type == "delete_pages":
-            expected["page_count"] = doc.page_count
-        if op_type in ("extract_pages", "split_document", "merge_documents"):
-            outputs = outputs + result.get("outputs", [])
-
-    expected.update({"absent_text": absent_text, "present_text": present_text,
-                     "rotations": rotations, "expected_pages": doc.page_count})
-
-    if output_path is None:
-        output_path = Path(job_dir) / "modified.pdf"
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    metadata = dict(doc.metadata or {})
-    metadata.setdefault("producer", "Aaira PDF Studio")
-    metadata["modDate"] = time.strftime("D:%Y%m%d%H%M%SZ", time.gmtime())
-    doc.set_metadata(metadata)
-
-    if context.get("rewrote_images"):
-        # Pixel redaction re-encodes affected images losslessly (PNG). Convert
-        # only those back to high-quality JPEG so the file does not balloon.
-        try:
-            doc.rewrite_images(quality=int(args.get("image_quality", 92)),
-                               lossless=True, lossy=False)
-        except Exception as exc:  # pragma: no cover - optional optimisation
-            log(f"Image recompression skipped: {exc}", "WARN")
-
-    temp_output = output_path.with_suffix(".tmp.pdf")
     try:
+        doc = pymupdf.open(str(source))
+    except Exception as exc:
+        raise EngineError(f"Could not open source PDF: {exc}", "corrupted_pdf") from exc
+
+    try:
+        if doc.needs_pass:
+            raise EngineError("Cannot modify an encrypted PDF", "encrypted_document")
+        if max_page_count > 0 and doc.page_count > max_page_count:
+            raise EngineError(
+                f"Document has {doc.page_count} pages, exceeding the {max_page_count}-page limit.",
+                "too_many_pages",
+            )
+
+        allow_user_paths = bool(args.get("allow_user_paths", False))
+        # Validate against Pydantic / jsonschema / strict rules before executing anything.
+        validate_plan_payload(
+            {"operations": operations, "schema_version": args.get("schema_version", "1.0")},
+            page_count=doc.page_count,
+            allow_paths=allow_user_paths,
+        )
+
+        # Refuse mutating operations when PDF encryption denies modification.
+        perms = _permissions(doc, str(source))
+        has_mutating = any(OPERATIONS.get(op.get("type", ""), {}).get("mutates", True) for op in operations)
+        if has_mutating and perms.get("encrypted") and not perms.get("can_modify", True):
+            raise EngineError(
+                "This PDF restricts modifications via encryption permissions; Aaira PDF Studio does not bypass PDF restrictions.",
+                "restricted_document",
+            )
+
+        originally_signed = bool(_signature_info(doc, str(source)).get("signed"))
+        original_sizes = {
+            str(i + 1): (round(doc[i].rect.width, 2), round(doc[i].rect.height, 2))
+            for i in range(doc.page_count)
+        }
+        original_text_hashes = {
+            str(i + 1): hashlib.sha256(doc[i].get_text("text").encode("utf-8")).hexdigest()
+            for i in range(doc.page_count)
+            if doc[i].get_text("text").strip()
+        }
+
+        compression_level = str(args.get("compression_level") or "lossless").lower()
+        context = {
+            "job_dir": str(job_dir),
+            "source_path": str(source),
+            "ocr_language": args.get("ocr_language", "eng"),
+            "ocr_preprocess": args.get("ocr_preprocess"),
+            "image_quality": int(args.get("image_quality", 92)),
+            "save_options": {"garbage": 3, "deflate": True},
+            "mutated": False,
+        }
+        if compression_level == "lossless":
+            context["save_options"]["garbage"] = 3
+
+        results = []
+        outputs: list[str] = []
+        absent_text: list[dict] = []
+        present_text: list[dict] = []
+        rotations: dict[str, int] = {}
+        reconciliations: list[dict] = []
+        touched_pages: set[int] = set()
+        size_changed_pages: set[int] = set()
+        structural_page_change = False
+
+        total_ops = len(operations)
+        for index, operation in enumerate(operations):
+            op_id = operation.get("id") or f"operation-{index + 1:03d}"
+            op_type = operation.get("type")
+            emit_progress(index + 1, total_ops, f"Running {op_type} ({op_id})")
+            try:
+                result = execute_operation(doc, operation, context)
+            except EngineError:
+                raise
+            except Exception as exc:  # unexpected engine error
+                raise EngineError(f"Operation {op_id} failed: {exc}", "operation_failed",
+                                  {"operation": op_id, "type": op_type}) from exc
+            result["id"] = op_id
+            results.append(result)
+            outputs.extend(result.get("outputs") or [])
+
+            affected = result.get("pages") or []
+            if OPERATIONS.get(op_type, {}).get("mutates", False):
+                touched_pages.update(affected)
+
+            if op_type == "remove_text" and operation.get("target_text"):
+                absent_text.append({
+                    "text": operation["target_text"],
+                    "pages": affected or operation.get("pages") or operation.get("page") or "all",
+                })
+            elif op_type == "replace_text":
+                target = (operation.get("target_text") or "").strip()
+                replacement = (operation.get("replacement_text") or "").strip()
+                target_pages = affected or operation.get("pages") or operation.get("page") or "all"
+                if target and target.lower() not in replacement.lower():
+                    absent_text.append({"text": target, "pages": target_pages})
+                if replacement and affected:
+                    present_text.append({"text": replacement, "pages": affected})
+            elif op_type == "add_text" and operation.get("text"):
+                present_text.append({"text": operation["text"], "pages": affected or "all"})
+            elif op_type == "add_watermark" and operation.get("text"):
+                present_text.append({"text": operation["text"], "pages": affected or "all"})
+            elif op_type == "add_header_footer":
+                if operation.get("header"):
+                    present_text.append({"text": operation["header"], "pages": affected or "all"})
+                if operation.get("footer"):
+                    present_text.append({"text": operation["footer"], "pages": affected or "all"})
+            elif op_type == "rotate_pages":
+                resulting_rots = (result.get("details") or {}).get("resulting_rotations") or {}
+                for page_key, new_angle in resulting_rots.items():
+                    rotations[str(page_key)] = int(new_angle) % 360
+                    page_num = int(page_key)
+                    if 1 <= page_num <= doc.page_count:
+                        original_sizes[str(page_num)] = (
+                            round(doc[page_num - 1].rect.width, 2),
+                            round(doc[page_num - 1].rect.height, 2),
+                        )
+            elif op_type == "crop_pages":
+                size_changed_pages.update(affected)
+            elif op_type in ("delete_pages", "reorder_pages"):
+                structural_page_change = True
+            elif op_type == "recalculate_totals":
+                calc = (result.get("details") or {}).get("calculation")
+                if isinstance(calc, dict):
+                    reconciliations.append(calc)
+
+        final_page_count = doc.page_count
+        if output_path is None:
+            output_path = job_dir / "modified.pdf"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        metadata = dict(doc.metadata or {})
+        metadata.setdefault("producer", "Aaira PDF Studio")
+        metadata["modDate"] = time.strftime("D:%Y%m%d%H%M%SZ", time.gmtime())
+        doc.set_metadata(metadata)
+
+        if context.get("rewrote_images"):
+            # Pixel redaction re-encodes affected images losslessly (PNG). Convert
+            # only those back to high-quality JPEG so the file does not balloon.
+            try:
+                doc.rewrite_images(quality=int(args.get("image_quality", 92)),
+                                   lossless=True, lossy=False)
+            except Exception as exc:  # pragma: no cover - optional optimisation
+                log(f"Image recompression skipped: {exc}", "WARN")
+
+        temp_output = output_path.with_suffix(".tmp.pdf")
         doc.save(str(temp_output), **context["save_options"])
     finally:
         doc.close()
+
     os.replace(temp_output, output_path)
 
-    verify = validate_document(str(output_path), {
-        "page_count": expected["page_count"],
-        "absent_text": [{"text": item["text"],
-                         "pages": _pages_list(item["pages"], expected["page_count"])}
-                        for item in absent_text],
-    })
+    expected_validation: dict = {
+        "page_count": final_page_count,
+        "original_sha256": source_sha,
+        "ocr_language": args.get("ocr_language", "eng"),
+        "absent_text": [
+            {"text": item["text"], "pages": _pages_list(item["pages"], final_page_count)}
+            for item in absent_text
+        ],
+        "present_text": [
+            {"text": item["text"], "pages": _pages_list(item["pages"], final_page_count)}
+            for item in present_text
+        ],
+        "rotations": {} if structural_page_change else rotations,
+        "reconciliations": reconciliations,
+        "originally_signed": originally_signed,
+        "mutated": bool(context.get("mutated")),
+    }
+    if not structural_page_change:
+        expected_validation["page_sizes"] = {
+            k: v for k, v in original_sizes.items() if int(k) not in size_changed_pages
+        }
+        expected_validation["unchanged_text_hashes"] = {
+            k: v for k, v in original_text_hashes.items() if int(k) not in touched_pages
+        }
+
+    verify = validate_document(output_path, expected_validation)
 
     return {
         "output": str(output_path),
-        "output_sha256": sha256_file(str(output_path)),
+        "source_sha256": source_sha,
+        "output_sha256": sha256_file(output_path),
         "output_size": os.path.getsize(output_path),
-        "page_count": expected["page_count"],
+        "page_count": final_page_count,
         "operations": results,
         "verification": verify,
         "side_outputs": sorted(set(outputs)),
@@ -222,35 +332,54 @@ def _handle(request: dict) -> dict:
         return _doctor()
     if command == "catalog":
         return catalog()
+    if command == "validate_plan":
+        plan = args.get("plan") or args
+        page_count = args.get("page_count")
+        return validate_plan_payload(plan, page_count=int(page_count) if page_count is not None else None,
+                                     allow_paths=bool(args.get("allow_user_paths", False)))
     if command == "inspect":
-        return inspect_document(sanitize_path(request["pdf"]),
-                                include_text=args.get("include_text", True),
-                                max_pages_text=args.get("max_pages_text", 40))
+        return inspect_document(
+            sanitize_path(request["pdf"]),
+            include_text=args.get("include_text", True),
+            max_pages_text=args.get("max_pages_text", 40),
+            max_pdf_bytes=int(args.get("max_pdf_bytes") or MAX_PDF_BYTES_DEFAULT),
+            max_page_count=int(args.get("max_page_count") or MAX_PAGE_COUNT_DEFAULT),
+            run_secondary=bool(args.get("run_secondary", True)),
+        )
     if command == "extract_text":
         return text_pages(sanitize_path(request["pdf"]), args.get("pages"))
     if command == "extract_tables":
         return _extract_tables(request)
     if command == "ocr":
         path = sanitize_path(request["pdf"])
-        doc = pymupdf.open(path)
-        selection = resolve_pages(args.get("pages"), doc.page_count)
-        doc.close()
-        pages = [ocr_page_text(number, str(path), dpi=args.get("dpi", 300),
-                               language=args.get("language", "eng"))
-                 for number in selection]
+        doc = pymupdf.open(str(path))
+        try:
+            selection = resolve_pages(args.get("pages"), doc.page_count)
+        finally:
+            doc.close()
+        pages = [
+            ocr_page_text(number, str(path), dpi=int(args.get("dpi", 300)),
+                          language=args.get("language", "eng"),
+                          preprocess=args.get("preprocess"))
+            for number in selection
+        ]
         return {"pages": pages}
     if command == "locate":
         path = sanitize_path(request["pdf"])
-        doc = pymupdf.open(path)
-        page_number = int(args.get("page", 1))
-        if page_number < 1 or page_number > doc.page_count:
-            raise EngineError("Page out of range", "invalid_page")
-        page = doc[page_number - 1]
-        found = locate_text(page, args.get("target_text", ""),
-                            mode=args.get("match", "exact"),
-                            padding=float(args.get("padding", 2.0)))
-        doc.close()
-        return found
+        doc = pymupdf.open(str(path))
+        try:
+            page_number = int(args.get("page", 1))
+            if page_number < 1 or page_number > doc.page_count:
+                raise EngineError("Page out of range", "invalid_page")
+            page = doc[page_number - 1]
+            return locate_text(page, args.get("target_text", ""),
+                               mode=args.get("match", "exact"),
+                               padding=float(args.get("padding", 2.0)),
+                               dpi=int(args.get("dpi", 300)),
+                               language=args.get("language", "eng"),
+                               preprocess=args.get("preprocess"))
+        finally:
+            doc.close()
     if command == "execute":
         return _execute(request)
     if command == "validate":
@@ -258,20 +387,27 @@ def _handle(request: dict) -> dict:
     if command == "compare":
         return compare_documents(sanitize_path(args["original"]),
                                  sanitize_path(args["modified"]),
-                                 dpi=args.get("dpi", 100),
+                                 dpi=int(args.get("dpi", 100)),
                                  preview_dir=args.get("preview_dir"))
     if command == "render":
         return render_pages(sanitize_path(request["pdf"]), args.get("pages"),
-                            dpi=args.get("dpi", 110), output_dir=args.get("output_dir"))
+                            dpi=int(args.get("dpi", 110)), output_dir=args.get("output_dir"))
     if command == "calc":
-        from calculations import amount_in_words, calculate_document, format_indian
+        from calculations import amount_in_words, calculate_document, format_indian, format_international
 
-        if args.get("mode") == "words":
+        mode = args.get("mode")
+        if mode == "words":
             return {"words": amount_in_words(args.get("amount", 0),
-                                             args.get("currency", "INR"))}
-        if args.get("mode") == "format":
+                                             args.get("currency", "INR"),
+                                             system=args.get("system"))}
+        if mode == "format":
+            if args.get("system") == "international":
+                return {"formatted": format_international(args.get("amount", 0))}
             return {"formatted": format_indian(args.get("amount", 0))}
-        return calculate_document(args)
+        try:
+            return calculate_document(args)
+        except ValueError as exc:
+            raise EngineError(str(exc), "invalid_calculation") from exc
     raise EngineError(f"Unknown command: {command!r}", "unknown_command")
 
 

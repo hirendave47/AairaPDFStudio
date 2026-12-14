@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var state: AppState
     @State private var cacheBytes: Int = 0
+    @State private var workspacePath: String = PythonBridge.applicationSupportDirectory.path
 
     var body: some View {
         TabView {
@@ -13,13 +14,19 @@ struct SettingsView: View {
                 .tabItem { Label("PDF", systemImage: "doc.richtext") }
             DependencySettingsTab()
                 .tabItem { Label("Dependencies", systemImage: "shippingbox") }
-            StorageSettingsTab(cacheBytes: $cacheBytes)
+            StorageSettingsTab(cacheBytes: $cacheBytes, workspacePath: $workspacePath)
                 .tabItem { Label("Storage", systemImage: "internaldrive") }
         }
-        .frame(width: 620, height: 520)
+        .frame(width: 650, height: 570)
         .task {
-            cacheBytes = await WorkspaceManager.shared.diskUsage()
+            await refreshWorkspaceStats()
         }
+    }
+
+    private func refreshWorkspaceStats() async {
+        await WorkspaceManager.shared.configure(workingDirectory: state.settings.workingDirectory)
+        workspacePath = await WorkspaceManager.shared.rootDirectory.path
+        cacheBytes = await WorkspaceManager.shared.diskUsage()
     }
 }
 
@@ -54,8 +61,9 @@ private struct AISettingsTab: View {
             Section("Models") {
                 HStack {
                     Picker("Reasoning model", selection: aiBinding(\.reasoningModel)) {
-                        if state.aiModels.isEmpty {
-                            Text(state.settings.ai.reasoningModel).tag(state.settings.ai.reasoningModel)
+                        let current = state.settings.ai.reasoningModel
+                        if state.aiModels.isEmpty || (!current.isEmpty && !state.aiModels.contains(where: { $0.id == current })) {
+                            Text(current.isEmpty ? "None selected" : current).tag(current)
                         }
                         ForEach(state.aiModels) { model in
                             Text(model.id).tag(model.id)
@@ -65,11 +73,30 @@ private struct AISettingsTab: View {
                         Task { await state.refreshModels() }
                     } label: { Image(systemName: "arrow.clockwise") }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("Refresh models")
                 }
-                Picker("Vision model", selection: aiBinding(\.visionModel)) {
+                Picker("Vision model", selection: Binding(
+                    get: { state.settings.ai.visionModel },
+                    set: { state.setVisionModel($0) }
+                )) {
+                    let visionModels = state.aiModels.filter(\.isVisionCapable)
+                    let otherModels = state.aiModels.filter { !$0.isVisionCapable }
+                    let current = state.settings.ai.visionModel
                     Text("None").tag("")
-                    ForEach(state.aiModels.filter(\.isVisionCapable)) { model in
-                        Text(model.id).tag(model.id)
+                    if !current.isEmpty && !state.aiModels.contains(where: { $0.id == current }) {
+                        Text(current).tag(current)
+                    }
+                    if !visionModels.isEmpty {
+                        Divider()
+                        ForEach(visionModels) { model in
+                            Text(model.id).tag(model.id)
+                        }
+                    }
+                    if !otherModels.isEmpty {
+                        Divider()
+                        ForEach(otherModels) { model in
+                            Text(model.id).tag(model.id)
+                        }
                     }
                 }
                 if let model = state.aiModels.first(where: { $0.id == state.settings.ai.reasoningModel }) {
@@ -94,6 +121,8 @@ private struct AISettingsTab: View {
                         value: aiBinding(\.contextLength), in: 2048...131072, step: 2048)
                 Stepper("Request timeout: \(Int(state.settings.ai.timeout)) s",
                         value: aiBinding(\.timeout), in: 30...900, step: 30)
+                Toggle("Stream explanations and document analysis",
+                       isOn: aiBinding(\.streamingEnabled))
                 Toggle("Request structured JSON output when supported",
                        isOn: aiBinding(\.useStructuredOutput))
                 Text("Structured output is requested first, then a plain JSON response. Plans are always validated locally.")
@@ -128,15 +157,26 @@ private struct PDFSettingsTab: View {
     @EnvironmentObject private var state: AppState
 
     private func binding<T>(_ keyPath: WritableKeyPath<AppSettings, T>) -> Binding<T> {
-        Binding(get: { state.settings[keyPath: keyPath] },
-                set: { state.settingsStore.settings[keyPath: keyPath] = $0 })
+        Binding(
+            get: { state.settings[keyPath: keyPath] },
+            set: {
+                state.settingsStore.settings[keyPath: keyPath] = $0
+                state.syncRuntimeSettings()
+            }
+        )
     }
 
     var body: some View {
         Form {
             Section("Python engine") {
                 HStack {
-                    TextField("Python executable", text: binding(\.pythonExecutable))
+                    TextField("Virtual environment folder", text: binding(\.pythonVirtualEnv))
+                        .textFieldStyle(.roundedBorder)
+                    Button("Choose…") { chooseVirtualEnv() }
+                    Button("Auto") { binding(\.pythonVirtualEnv).wrappedValue = "" }
+                }
+                HStack {
+                    TextField("Python executable override", text: binding(\.pythonExecutable))
                         .textFieldStyle(.roundedBorder)
                     Button("Choose…") { choosePython() }
                     Button("Auto") { binding(\.pythonExecutable).wrappedValue = "" }
@@ -144,7 +184,7 @@ private struct PDFSettingsTab: View {
                 Text("Effective: \(state.effectivePython)")
                     .font(.caption2).foregroundStyle(.secondary)
                     .textSelection(.enabled)
-                Text("The dedicated virtual environment lives in Application Support and is never installed into the system Python.")
+                Text("Defaults to ~/Library/Application Support/AairaPDFStudio/python-env (with automatic fallback to legacy AIPDFEditor if present).")
                     .font(.caption2).foregroundStyle(.secondary)
             }
 
@@ -160,36 +200,60 @@ private struct PDFSettingsTab: View {
                             .map { $0.trimmingCharacters(in: .whitespaces) }
                             .filter { !$0.isEmpty }
                         binding(\.ocrLanguages).wrappedValue = languages.isEmpty ? ["en-US"] : languages
-                    }))
-                    .textFieldStyle(.roundedBorder)
+                    }
+                ))
+                .textFieldStyle(.roundedBorder)
                 Stepper("OCR render DPI: \(state.settings.ocrDPI)",
                         value: binding(\.ocrDPI), in: 150...600, step: 50)
+                Toggle("Preprocess scanned pages before OCR", isOn: binding(\.ocrPreprocess.enabled))
+                if state.settings.ocrPreprocess.enabled {
+                    HStack(spacing: 14) {
+                        Toggle("Grayscale", isOn: binding(\.ocrPreprocess.grayscale))
+                        Toggle("Contrast", isOn: binding(\.ocrPreprocess.contrast))
+                        Toggle("Denoise", isOn: binding(\.ocrPreprocess.denoise))
+                        Toggle("Deskew", isOn: binding(\.ocrPreprocess.deskew))
+                    }
+                    .font(.caption)
+                }
             }
 
             Section("Rendering & output") {
-                Stepper("Preview render DPI: \(state.settings.renderDPI)",
+                Stepper("Diff / render DPI: \(state.settings.renderDPI)",
                         value: binding(\.renderDPI), in: 72...300, step: 12)
                 LabeledContent("JPEG quality for re-encoded images") {
                     HStack {
-                        Slider(value: Binding(get: { Double(state.settings.outputQuality) },
-                                              set: { state.settingsStore.settings.outputQuality = Int($0) }),
-                               in: 60...100, step: 1)
+                        Slider(value: Binding(
+                            get: { Double(state.settings.outputQuality) },
+                            set: { state.settingsStore.settings.outputQuality = Int($0) }
+                        ), in: 60...100, step: 1)
                         Text("\(state.settings.outputQuality)")
                             .font(.caption.monospacedDigit())
                     }
                 }
                 Picker("Compression", selection: binding(\.compressionLevel)) {
                     Text("Lossless (recommended)").tag("lossless")
-                    Text("Screen").tag("screen")
-                    Text("eBook").tag("ebook")
-                    Text("Printer").tag("printer")
-                    Text("Prepress").tag("prepress")
+                    Text("Balanced (JPEG re-encode)").tag("balanced")
+                    Text("Screen (Ghostscript)").tag("screen")
+                    Text("eBook (Ghostscript)").tag("ebook")
+                    Text("Printer (Ghostscript)").tag("printer")
+                    Text("Prepress (Ghostscript)").tag("prepress")
                 }
                 Stepper("Max concurrent tasks: \(state.settings.maxConcurrentTasks)",
-                        value: binding(\.maxConcurrentTasks), in: 1...4)
+                        value: binding(\.maxConcurrentTasks), in: 1...8)
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func chooseVirtualEnv() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = PythonBridge.applicationSupportDirectory
+        if panel.runModal() == .OK, let url = panel.url {
+            binding(\.pythonVirtualEnv).wrappedValue = url.path
+        }
     }
 
     private func choosePython() {
@@ -199,7 +263,7 @@ private struct PDFSettingsTab: View {
         panel.nameFieldStringValue = "python3"
         panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin")
         if panel.runModal() == .OK, let url = panel.url {
-            state.settingsStore.settings.pythonExecutable = url.path
+            binding(\.pythonExecutable).wrappedValue = url.path
         }
     }
 }
@@ -217,7 +281,7 @@ private struct DependencySettingsTab: View {
                 }
                 Text(state.dependencies.isReady
                      ? "All required dependencies are present"
-                     : "\(state.dependencies.missingRequired.count) required item(s) missing")
+                     : "\(state.dependencies.missingRequired.count) required item(s) need attention")
                     .font(.callout)
                     .foregroundStyle(state.dependencies.isReady ? .green : .orange)
                 Spacer()
@@ -225,11 +289,22 @@ private struct DependencySettingsTab: View {
                     Task {
                         await state.dependencies.refresh(
                             pythonPreference: state.settings.pythonExecutable.isEmpty
-                                ? nil : state.settings.pythonExecutable)
+                                ? nil : state.settings.pythonExecutable,
+                            virtualEnvPreference: state.settings.pythonVirtualEnv.isEmpty
+                                ? nil : state.settings.pythonVirtualEnv
+                        )
                     }
                 }
             }
             .padding()
+            if state.dependencies.usingLegacyVirtualEnv {
+                InfoBanner(
+                    text: "Using the existing legacy AIPDFEditor virtual environment. Run Scripts/install_dependencies.sh when convenient to create the new AairaPDFStudio environment.",
+                    color: .blue,
+                    icon: "info.circle"
+                )
+                .padding([.horizontal, .bottom], 10)
+            }
             Divider()
             List {
                 Section("Environment") {
@@ -273,14 +348,27 @@ private struct DependencySettingsTab: View {
     }
 
     private func row(_ item: DependencyManager.Dependency) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: item.status == .ready ? "checkmark.circle.fill"
-                  : (item.required ? "xmark.octagon.fill" : "exclamationmark.circle"))
-                .foregroundStyle(item.status == .ready ? .green : (item.required ? .red : .orange))
+        let icon: String
+        let tint: Color
+        switch item.status {
+        case .ready:
+            icon = "checkmark.circle.fill"
+            tint = .green
+        case .outdated:
+            icon = "exclamationmark.triangle.fill"
+            tint = .orange
+        default:
+            icon = item.required ? "xmark.octagon.fill" : "exclamationmark.circle"
+            tint = item.required ? .red : .orange
+        }
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
                     Text(item.name).font(.callout.weight(.medium))
                     if item.required { Badge(text: "required", color: .secondary) }
+                    if item.status == .outdated { Badge(text: "outdated", color: .orange) }
                     if let version = item.version {
                         Text(version).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }
@@ -304,31 +392,46 @@ private struct DependencySettingsTab: View {
 private struct StorageSettingsTab: View {
     @EnvironmentObject private var state: AppState
     @Binding var cacheBytes: Int
+    @Binding var workspacePath: String
 
     private func binding<T>(_ keyPath: WritableKeyPath<AppSettings, T>) -> Binding<T> {
-        Binding(get: { state.settings[keyPath: keyPath] },
-                set: { state.settingsStore.settings[keyPath: keyPath] = $0 })
+        Binding(
+            get: { state.settings[keyPath: keyPath] },
+            set: {
+                state.settingsStore.settings[keyPath: keyPath] = $0
+                state.syncRuntimeSettings()
+            }
+        )
     }
 
     var body: some View {
         Form {
             Section("Workspace") {
-                LabeledContent("Working directory") {
-                    Text(PythonBridge.applicationSupportDirectory.path)
-                        .font(.caption2).textSelection(.enabled).lineLimit(1)
+                HStack {
+                    TextField("Working directory", text: binding(\.workingDirectory),
+                              prompt: Text(PythonBridge.applicationSupportDirectory.path))
+                        .textFieldStyle(.roundedBorder)
+                    Button("Choose…") { chooseWorkingDirectory() }
+                    Button("Reset") {
+                        binding(\.workingDirectory).wrappedValue = ""
+                        Task { await refreshStats() }
+                    }
                 }
                 HStack {
-                    Text("Job cache: \(ByteCountFormatter.string(fromByteCount: Int64(cacheBytes), countStyle: .file))")
+                    Text("Job & OCR cache: \(ByteCountFormatter.string(fromByteCount: Int64(cacheBytes), countStyle: .file))")
                         .font(.caption)
                     Spacer()
                     Button("Open in Finder") {
-                        NSWorkspace.shared.open(PythonBridge.applicationSupportDirectory)
+                        let url = URL(fileURLWithPath: workspacePath, isDirectory: true)
+                        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(url)
                     }
                     Button("Clear cache") {
                         Task {
                             try? await WorkspaceManager.shared.removeAllJobs()
+                            ThumbnailProvider.shared.removeAll()
                             cacheBytes = await WorkspaceManager.shared.diskUsage()
-                            state.log(.info, "Storage", "Cleared job cache")
+                            state.log(.info, "Storage", "Cleared job, inspection, OCR, and thumbnail caches")
                         }
                     }
                 }
@@ -350,12 +453,16 @@ private struct StorageSettingsTab: View {
                         value: binding(\.maxPDFSizeMB), in: 10...2000, step: 10)
                 Stepper("Maximum page count: \(state.settings.maxPageCount)",
                         value: binding(\.maxPageCount), in: 10...5000, step: 10)
+                Stepper("Maximum raster image size: \(state.settings.maxImageMegapixels) MP",
+                        value: binding(\.maxImageMegapixels), in: 10...500, step: 10)
+                Stepper("Maximum decompressed memory cap: \(state.settings.maxDecompressedMB) MB",
+                        value: binding(\.maxDecompressedMB), in: 64...4096, step: 64)
             }
 
             Section("Maintenance") {
                 HStack {
                     Button("Clear processing history") {
-                        state.clearLogs()
+                        state.clearAllHistory()
                     }
                     Button("Export diagnostics") { state.exportDiagnostics() }
                     Spacer()
@@ -363,5 +470,26 @@ private struct StorageSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: state.settings.workingDirectory) { _, _ in
+            Task { await refreshStats() }
+        }
+    }
+
+    private func chooseWorkingDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            binding(\.workingDirectory).wrappedValue = url.path
+            Task { await refreshStats() }
+        }
+    }
+
+    private func refreshStats() async {
+        await WorkspaceManager.shared.configure(workingDirectory: state.settings.workingDirectory)
+        workspacePath = await WorkspaceManager.shared.rootDirectory.path
+        cacheBytes = await WorkspaceManager.shared.diskUsage()
     }
 }

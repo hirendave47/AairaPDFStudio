@@ -1,10 +1,42 @@
 import Foundation
 
+struct PDFPageImageInfo: Codable, Hashable, Sendable {
+    let width: Int
+    let height: Int
+    let bpc: Int?
+    let colorspace: String?
+    let estimatedDpi: Double?
+    let bbox: [Double]?
+}
+
+struct PDFPageAnnotationInfo: Codable, Hashable, Sendable {
+    let type: String?
+    let content: String?
+    let rect: [Double]?
+}
+
+struct PDFPageLinkInfo: Codable, Hashable, Sendable {
+    let uri: String?
+    let targetPage: Int?
+    let rect: [Double]?
+}
+
+struct PDFSecondaryVerification: Codable, Hashable, Sendable {
+    let pdfinfoPages: Int?
+    let pdfinfoVersion: String?
+    let pdfinfoEncrypted: String?
+    let pdfinfoWarning: String?
+    let qpdfStatus: String?
+    let qpdfDetail: String?
+    let pdffontsCount: Int?
+}
+
 struct PDFPageInfo: Codable, Identifiable, Hashable, Sendable {
     var id: Int { number }
     let number: Int
     let width: Double
     let height: Double
+    let orientation: String?
     let rotation: Int
     let mediaBox: [Double]
     let cropBox: [Double]
@@ -13,10 +45,14 @@ struct PDFPageInfo: Codable, Identifiable, Hashable, Sendable {
     let imageCount: Int
     let imageAreaRatio: Double
     let estimatedImageDpi: Double?
+    let images: [PDFPageImageInfo]?
     let hasVectorDrawings: Bool
     let annotationCount: Int
+    let annotations: [PDFPageAnnotationInfo]?
     let linkCount: Int
+    let links: [PDFPageLinkInfo]?
     let classification: String
+    let error: String?
 
     var classificationLabel: String {
         switch classification {
@@ -25,8 +61,15 @@ struct PDFPageInfo: Codable, Identifiable, Hashable, Sendable {
         case "hybrid": return "Hybrid"
         case "vector": return "Vector"
         case "empty": return "Empty"
+        case "damaged": return "Damaged"
         default: return classification.capitalized
         }
+    }
+
+    var orientationLabel: String {
+        if let orientation, !orientation.isEmpty { return orientation.capitalized }
+        if abs(width - height) < 1 { return "Square" }
+        return width > height ? "Landscape" : "Portrait"
     }
 
     var sizeLabel: String {
@@ -45,12 +88,14 @@ struct PDFFontInfo: Codable, Identifiable, Hashable, Sendable {
 }
 
 struct PDFFormField: Codable, Identifiable, Hashable, Sendable {
-    var id: String { name ?? UUID().uuidString }
+    var id: String { "\(page ?? 0)-\(name ?? "unnamed")" }
     let name: String?
     let type: String?
     let page: Int?
-    let value: String?
+    let value: JSONValue?
     let readOnly: Bool?
+
+    var displayValue: String { value?.displayString ?? "" }
 }
 
 struct PDFBookmark: Codable, Identifiable, Hashable, Sendable {
@@ -67,6 +112,7 @@ struct PDFPermissions: Codable, Hashable, Sendable {
     let canCopy: Bool?
     let canAnnotate: Bool?
     let canModify: Bool?
+    let linearized: Bool?
 }
 
 struct PDFSignatureInfo: Codable, Hashable, Sendable {
@@ -103,6 +149,7 @@ struct PDFDocumentInfo: Codable, Identifiable, Hashable, Sendable {
     let signatures: PDFSignatureInfo
     let encrypted: Bool
     let pageTexts: [String: String]?
+    let secondaryVerification: PDFSecondaryVerification?
 
     var fileSizeLabel: String {
         ByteCountFormatter.string(fromByteCount: Int64(fileSize), countStyle: .file)
@@ -114,6 +161,7 @@ struct PDFDocumentInfo: Codable, Identifiable, Hashable, Sendable {
         case "scanned": return "Scanned"
         case "hybrid": return "Hybrid"
         case "mixed": return "Mixed"
+        case "damaged": return "Damaged"
         default: return documentClassification.capitalized
         }
     }
@@ -122,20 +170,11 @@ struct PDFDocumentInfo: Codable, Identifiable, Hashable, Sendable {
         !hasTextLayer || pages.contains { $0.classification == "scanned" }
     }
 
+    var modificationRestricted: Bool {
+        permissions.encrypted && permissions.canModify == false
+    }
+
     func text(forPage number: Int) -> String {
         pageTexts?[String(number)] ?? ""
     }
-}
-
-struct DocumentDigest: Sendable {
-    let pageCount: Int
-    let classification: String
-    let pages: [PageDigest]
-}
-
-struct PageDigest: Sendable {
-    let page: Int
-    let text: String
-    let ocrText: String?
-    let isScanned: Bool
 }

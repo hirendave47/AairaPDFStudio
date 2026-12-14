@@ -2,6 +2,8 @@
 # Verify every dependency Aaira PDF Studio expects and print a report.
 set -uo pipefail
 
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
 FAILED=0
 check_tool() {
     local name="$1" required="$2" hint="$3"
@@ -19,6 +21,11 @@ echo "Command-line tools"
 check_tool qpdf required "brew install qpdf"
 check_tool pdfinfo required "brew install poppler"
 check_tool pdftotext required "brew install poppler"
+check_tool pdfimages optional "brew install poppler"
+check_tool pdffonts optional "brew install poppler"
+check_tool pdftoppm optional "brew install poppler"
+check_tool pdftocairo optional "brew install poppler"
+check_tool pdfsig optional "brew install poppler"
 check_tool tesseract required "brew install tesseract"
 check_tool gs optional "brew install ghostscript"
 check_tool ocrmypdf optional "brew install ocrmypdf"
@@ -27,14 +34,29 @@ check_tool magick optional "brew install imagemagick"
 
 echo
 echo "Python environment"
-VENV="$HOME/Library/Application Support/AIPDFEditor/python-env"
-if [[ -x "$VENV/bin/python" ]]; then
+PRIMARY_VENV="$HOME/Library/Application Support/AairaPDFStudio/python-env"
+LEGACY_VENV="$HOME/Library/Application Support/AIPDFEditor/python-env"
+VENV=""
+if [[ -x "$PRIMARY_VENV/bin/python" ]]; then
+    VENV="$PRIMARY_VENV"
+    echo "  Using primary venv: $VENV"
+elif [[ -x "$LEGACY_VENV/bin/python" ]]; then
+    VENV="$LEGACY_VENV"
+    echo "  Using legacy fallback venv: $VENV"
+    echo "  (Run Scripts/install_dependencies.sh when ready to migrate to AairaPDFStudio.)"
+fi
+
+if [[ -n "$VENV" ]]; then
     "$VENV/bin/python" - <<'PY'
 import importlib, sys
-print("  Python", sys.version.split()[0])
-required = ["pymupdf", "pikepdf", "pypdf", "pdfplumber", "reportlab", "numpy", "PIL", "pydantic"]
-optional = ["jsonschema", "num2words", "fontTools", "pytest"]
+major, minor = sys.version_info[:2]
+print(f"  Python {sys.version.split()[0]}")
 failed = False
+if (major, minor) < (3, 11):
+    print("  ✗ Python 3.11+ is required")
+    failed = True
+required = ["pymupdf", "pikepdf", "pypdf", "pdfplumber", "reportlab", "numpy", "PIL", "pydantic"]
+optional = ["jsonschema", "num2words", "fontTools", "pytest", "cv2", "pytesseract", "skimage"]
 for name in required:
     try:
         module = importlib.import_module(name)

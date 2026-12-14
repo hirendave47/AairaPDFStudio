@@ -83,6 +83,7 @@ struct EmptyWorkspaceView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
+            .accessibilityLabel("Open a PDF document")
             Text("⌘O")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
@@ -102,19 +103,41 @@ struct EmptyWorkspaceView: View {
 @MainActor
 final class ThumbnailProvider {
     static let shared = ThumbnailProvider()
-    private var cache: [String: NSImage] = [:]
+
+    private let cache: NSCache<NSString, NSImage> = {
+        let store = NSCache<NSString, NSImage>()
+        store.countLimit = 150
+        store.totalCostLimit = 64 * 1_048_576
+        return store
+    }()
 
     func thumbnail(for document: PDFDocument, page: Int, width: CGFloat = 150) -> NSImage? {
-        let key = "\(document.documentURL?.path ?? "memory")-\(page)-\(Int(width))"
-        if let cached = cache[key] { return cached }
+        let docKey: String
+        if let url = document.documentURL {
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+            docKey = "\(url.path)#\(Int(mtime))"
+        } else {
+            docKey = "mem-\(ObjectIdentifier(document).hashValue)"
+        }
+        let cacheKey = "\(docKey)-p\(page)-w\(Int(width))" as NSString
+        if let cached = cache.object(forKey: cacheKey) {
+            return cached
+        }
         guard let pdfPage = document.page(at: page - 1) else { return nil }
         let bounds = pdfPage.bounds(for: .cropBox)
-        let scale = width / max(1, bounds.width)
-        let size = NSSize(width: width, height: bounds.height * scale)
+        let rotated = abs(pdfPage.rotation) % 180 != 0
+        let displayWidth = max(1, rotated ? bounds.height : bounds.width)
+        let displayHeight = max(1, rotated ? bounds.width : bounds.height)
+        let scale = width / displayWidth
+        let size = NSSize(width: width, height: displayHeight * scale)
         let image = pdfPage.thumbnail(of: size, for: .cropBox)
-        cache[key] = image
-        if cache.count > 200 { cache.removeAll() }
+        let cost = max(1, Int(size.width * size.height * 4))
+        cache.setObject(image, forKey: cacheKey, cost: cost)
         return image
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
     }
 }
 
@@ -125,6 +148,10 @@ struct PageThumbnail: View {
     var isSelected = false
 
     @State private var image: NSImage?
+
+    private var taskKey: String {
+        "\(document.documentURL?.path ?? "mem")-\(ObjectIdentifier(document).hashValue)-\(pageNumber)-\(Int(width))"
+    }
 
     var body: some View {
         VStack(spacing: 4) {
@@ -150,7 +177,9 @@ struct PageThumbnail: View {
                 .font(.system(size: 9, weight: isSelected ? .bold : .regular))
                 .foregroundStyle(isSelected ? Color.accentColor : .secondary)
         }
-        .task(id: pageNumber) {
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Page \(pageNumber)\(isSelected ? ", selected" : "")")
+        .task(id: taskKey) {
             image = ThumbnailProvider.shared.thumbnail(for: document, page: pageNumber, width: width)
         }
     }
@@ -167,7 +196,7 @@ struct KeyValueRow: View {
             Text(key)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: 78, alignment: .leading)
+                .frame(width: 82, alignment: .leading)
             Text(value)
                 .font(.caption)
                 .textSelection(.enabled)

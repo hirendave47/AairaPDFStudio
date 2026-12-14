@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+from common import EngineError
 from inspect_pdf import inspect_document, text_pages
 
 
@@ -13,7 +16,11 @@ def test_native_text_document(text_pdf):
     assert info["encrypted"] is False
     assert len(info["sha256"]) == 64
     assert all(page["classification"] == "text" for page in info["pages"])
+    assert all(page["orientation"] == "portrait" for page in info["pages"])
     assert all(page["width"] == 595 and page["height"] == 842 for page in info["pages"])
+    assert "images" in info["pages"][0]
+    assert "annotations" in info["pages"][0]
+    assert "links" in info["pages"][0]
     assert "Quarterly Technical Report" in info["page_texts"][1]
 
 
@@ -41,10 +48,13 @@ def test_text_pages_respects_selection(text_pdf):
     assert page["blocks"]
 
 
-def test_inspection_reports_missing_file(tmp_path):
-    from common import EngineError
-    import pytest
-
+def test_inspection_reports_missing_and_corrupted_file(tmp_path):
     with pytest.raises(EngineError) as error:
         inspect_document(str(tmp_path / "nope.pdf"))
     assert error.value.code == "file_not_found"
+
+    corrupt = tmp_path / "corrupt.pdf"
+    corrupt.write_bytes(b"not a real pdf document")
+    with pytest.raises(EngineError) as corrupt_err:
+        inspect_document(str(corrupt))
+    assert corrupt_err.value.code == "corrupted_pdf"

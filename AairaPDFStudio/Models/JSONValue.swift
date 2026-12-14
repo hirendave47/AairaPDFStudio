@@ -1,7 +1,7 @@
 import Foundation
 
-/// A JSON value usable for dynamic payloads (engine requests, plan parameters).
-enum JSONValue: Codable, Equatable, Sendable {
+/// A JSON value usable for dynamic payloads (engine requests, plan parameters, form values).
+enum JSONValue: Codable, Equatable, Hashable, Sendable {
     case string(String)
     case int(Int)
     case double(Double)
@@ -48,6 +48,18 @@ enum JSONValue: Codable, Equatable, Sendable {
     var stringValue: String? {
         if case .string(let value) = self { return value }
         return nil
+    }
+
+    var displayString: String {
+        switch self {
+        case .string(let value): return value
+        case .int(let value): return String(value)
+        case .double(let value): return String(value)
+        case .bool(let value): return value ? "true" : "false"
+        case .null: return ""
+        case .array(let values): return values.map(\.displayString).joined(separator: ", ")
+        case .object(let dict): return "\(dict.count) field(s)"
+        }
     }
 
     var intValue: Int? {
@@ -145,36 +157,61 @@ enum PageSpec: Codable, Equatable, Hashable, Sendable {
     var displayLabel: String {
         switch self {
         case .single(let value): return "Page \(value)"
-        case .string(let value): return value == "all" ? "All pages" : value
+        case .string(let value): return value.lowercased() == "all" ? "All pages" : value
         case .list(let values): return "Pages " + values.map(String.init).joined(separator: ", ")
         }
     }
 
-    /// Resolves the selection against a page count, clamping nothing.
-    func pageNumbers(pageCount: Int) -> [Int] {
+    /// Parses requested numbers alongside any out-of-range or malformed entries.
+    func resolve(pageCount: Int) -> (valid: [Int], outOfRange: [Int], malformed: [String]) {
+        guard pageCount > 0 else { return ([], [], ["empty document"]) }
+        let bounds = 1...pageCount
+        var valid: [Int] = []
+        var outOfRange: [Int] = []
+        var malformed: [String] = []
+        var seen = Set<Int>()
+
+        func accept(_ number: Int) {
+            if bounds.contains(number) {
+                if seen.insert(number).inserted { valid.append(number) }
+            } else if !outOfRange.contains(number) {
+                outOfRange.append(number)
+            }
+        }
+
         switch self {
         case .single(let value):
-            return (1...max(1, pageCount)).contains(value) ? [value] : []
+            accept(value)
         case .list(let values):
-            return values.filter { (1...max(1, pageCount)).contains($0) }
+            if values.isEmpty { malformed.append("empty list") }
+            for value in values { accept(value) }
         case .string(let text):
-            let trimmed = text.trimmingCharacters(in: .whitespaces).lowercased()
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if trimmed.isEmpty || trimmed == "all" {
-                return Array(1...max(1, pageCount))
+                return (Array(bounds), [], [])
             }
-            if trimmed == "odd" { return (1...max(1, pageCount)).filter { $0 % 2 == 1 } }
-            if trimmed == "even" { return (1...max(1, pageCount)).filter { $0 % 2 == 0 } }
-            var pages: [Int] = []
+            if trimmed == "odd" { return (Array(bounds).filter { $0 % 2 == 1 }, [], []) }
+            if trimmed == "even" { return (Array(bounds).filter { $0 % 2 == 0 }, [], []) }
             for chunk in trimmed.replacingOccurrences(of: " ", with: "").split(separator: ",") {
-                let parts = chunk.split(separator: "-")
-                if parts.count == 2, let start = Int(parts[0]), let end = Int(parts[1]), start <= end {
-                    pages.append(contentsOf: start...end)
+                if chunk.contains("-") {
+                    let parts = chunk.split(separator: "-", omittingEmptySubsequences: false)
+                    if parts.count == 2, let start = Int(parts[0]), let end = Int(parts[1]), start <= end {
+                        for number in start...end { accept(number) }
+                    } else {
+                        malformed.append(String(chunk))
+                    }
                 } else if let number = Int(chunk) {
-                    pages.append(number)
+                    accept(number)
+                } else {
+                    malformed.append(String(chunk))
                 }
             }
-            let valid = Set(1...max(1, pageCount))
-            return pages.filter { valid.contains($0) }
         }
+        return (valid.sorted(), outOfRange.sorted(), malformed)
+    }
+
+    /// Resolves only the valid 1-based page numbers without silently expanding invalid values.
+    func pageNumbers(pageCount: Int) -> [Int] {
+        resolve(pageCount: pageCount).valid
     }
 }

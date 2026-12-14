@@ -6,21 +6,38 @@ struct AIModel: Codable, Identifiable, Hashable, Sendable {
     let modelType: String?
     let maxModelLen: Int?
 
-    var displayName: String { id }
-    var isVisionCapable: Bool {
-        guard let type = modelType?.lowercased() else { return false }
-        return type.contains("vlm") || type.contains("vision") || type.contains("image")
+    enum CodingKeys: String, CodingKey {
+        case id
+        case ownedBy = "owned_by"
+        case modelType = "model_type"
+        case maxModelLen = "max_model_len"
     }
+
+    var displayName: String { id }
+
+    var isVisionCapable: Bool {
+        let type = modelType?.lowercased() ?? ""
+        if type.contains("vlm") || type.contains("vision") || type.contains("image") || type.contains("multimodal") {
+            return true
+        }
+        // Fallback hint only when the server omits model_type metadata.
+        if type.isEmpty {
+            let loweredID = id.lowercased()
+            return loweredID.contains("-vl") || loweredID.contains("_vl") || loweredID.contains("vision")
+        }
+        return false
+    }
+
     var contextLabel: String {
         guard let length = maxModelLen, length > 0 else { return "context unknown" }
-        if length >= 1000 { return "\(length / 1024)k context" }
+        if length >= 1024 { return "\(length / 1024)k context" }
         return "\(length) context"
     }
 }
 
 struct AIConfig: Codable, Equatable, Sendable {
     var baseURLString: String = "http://127.0.0.1:8000/v1"
-    var reasoningModel: String = "unsloth_Qwen4-35B-A3B-UD-MLX-4bit"
+    var reasoningModel: String = ""
     var visionModel: String = ""
     var apiKey: String = ""
     var contextLength: Int = 32768
@@ -38,16 +55,44 @@ struct AIConfig: Codable, Equatable, Sendable {
 struct ChatMessage: Codable, Sendable {
     let role: String
     let content: String
+    let imageDataURLs: [String]
+
+    init(role: String, content: String, imageDataURLs: [String] = []) {
+        self.role = role
+        self.content = content
+        self.imageDataURLs = imageDataURLs
+    }
 
     static func system(_ text: String) -> ChatMessage { .init(role: "system", content: text) }
-    static func user(_ text: String) -> ChatMessage { .init(role: "user", content: text) }
+    static func user(_ text: String, images: [String] = []) -> ChatMessage {
+        .init(role: "user", content: text, imageDataURLs: images)
+    }
     static func assistant(_ text: String) -> ChatMessage { .init(role: "assistant", content: text) }
+
+    var hasImages: Bool { !imageDataURLs.isEmpty }
+
+    func toAPIDictionary() -> [String: Any] {
+        guard !imageDataURLs.isEmpty else {
+            return ["role": role, "content": content]
+        }
+        var parts: [[String: Any]] = [["type": "text", "text": content]]
+        for url in imageDataURLs {
+            parts.append(["type": "image_url", "image_url": ["url": url]])
+        }
+        return ["role": role, "content": parts]
+    }
 }
 
-struct ChatUsage: Codable, Sendable {
+struct ChatUsage: Codable, Equatable, Sendable {
     let promptTokens: Int?
     let completionTokens: Int?
     let totalTokens: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case promptTokens = "prompt_tokens"
+        case completionTokens = "completion_tokens"
+        case totalTokens = "total_tokens"
+    }
 }
 
 struct ChatResult: Sendable {

@@ -3,23 +3,25 @@
 Aaira PDF Studio separates three concerns that must never blur:
 
 1. **Understanding** — the local LLM interprets an instruction against the
-   document and proposes operations.
-2. **Execution** — a fixed Python operation registry performs edits.
-3. **Verification** — structural and visual checks decide whether the result may
-   be exported.
+   document and proposes operations (or produces a read-only analysis).
+2. **Execution** — a fixed Python operation registry validates the payload and
+   performs deterministic edits.
+3. **Verification** — structural, textual, and visual checks decide whether the
+   result may be exported.
 
 ```
-SwiftUI UI  ──►  AppState (orchestration)
+SwiftUI UI  ──►  AppState (orchestration + tracked cancellation + multi-doc tabs)
                     │
-                    ├─ PDFInspectionService ──► Python engine "inspect"
-                    ├─ OCRService (Apple Vision) ──► bounding boxes + text
-                    ├─ OMLXClient ──► POST /v1/chat/completions (JSON plan)
-                    ├─ ModificationPlanValidator (pages, params, registry)
+                    ├─ PDFInspectionService ──► SHA-256 cache / Python "inspect"
+                    ├─ OCRService (Vision / Tesseract + preprocessing) ──► SHA-256 cache
+                    ├─ OMLXClient (InferenceGate) ──► POST /v1/chat/completions
+                    ├─ ModificationPlanValidator + Python "validate_plan"
                     └─ PlanExecutionService ──► PythonBridge (JSON over stdio)
                                                     │
-                                                    ├─ operations.py (registry)
-                                                    ├─ validate_pdf.py (QPDF, pdfinfo, render, absent text)
-                                                    └─ compare_pdf.py (pixel diff + previews)
+                                                    ├─ schemas.py (strict plan contract)
+                                                    ├─ operations.py (25-op registry)
+                                                    ├─ validate_pdf.py (QPDF, pdfinfo, pdffonts, render, text, rotation, hashes)
+                                                    └─ compare_pdf.py (pixel diff, regions, overlays, optional SSIM)
 ```
 
 ## Modules
@@ -28,50 +30,62 @@ SwiftUI UI  ──►  AppState (orchestration)
 
 | File | Responsibility |
 | --- | --- |
-| `App/AairaPDFStudioApp.swift` | SwiftUI entry point, window, commands, `--headless` branch |
-| `ViewModels/AppState.swift` | Single source of truth: import → inspect → OCR → plan → apply → export, undo, logging |
-| `Services/OMLXClient.swift` | `GET /v1/models`, `POST /v1/chat/completions`, streaming; disables reasoning-mode thinking and recovers JSON from `reasoning_content` |
-| `Services/AIPlanner.swift` | Builds prompt, calls the model, extracts JSON, decodes, validates, retries once with findings |
-| `Services/PromptLibrary.swift` | Loads `Resources/Prompts/*.txt`, builds the bounded document context |
-| `Services/ModificationPlanValidator.swift` | Rejects unknown operations, bad pages, invalid rectangles, unresolved targets; flags signatures and OCR ambiguity |
-| `Services/PlanExecutionService.swift` | Sends the approved plan to the engine, decodes the report, runs the visual comparison |
-| `Services/PythonBridge.swift` | JSON-over-stdio transport: one request, one response, absolute paths |
-| `Services/ProcessRunner.swift` | Safe `Process` execution: argument arrays, PATH for Homebrew, timeout, cancellation, resume-once exit handling |
-| `Services/PDFInspectionService.swift` | Wraps the `inspect` command |
-| `Services/OCRService.swift` | Apple Vision `VNRecognizeTextRequest`, line grouping, confidence |
-| `Services/PDFValidationService.swift` | Wraps `validate` |
-| `Services/DependencyManager.swift` | Discovers tools, versions, venv and Python packages; powers Settings → Dependencies |
-| `Services/WorkspaceManager.swift` | Per-job private directories, SHA-256 integrity, plan/report files, cleanup |
-| `Models/*` | Codable models for documents, plans, operations, validation, comparison |
+| `App/AairaPDFStudioApp.swift` | SwiftUI entry point, window, menu commands (including Merge, Analyze, Re-inspect, validation-gated Export), `--headless` exit handling |
+| `ViewModels/AppState.swift` | Single source of truth: multi-document switcher, import → inspect → OCR → analyze/plan → double-validate → confirm → apply → export, cumulative undo/redo replay with rollback, sanitized diagnostics, memory readout |
+| `Services/AppLogger.swift` | `os.Logger` wrapper with thread-safe `storeDocumentText` opt-in and redaction of bearer tokens, API keys, `/Users/<name>` paths, and sensitive JSON text keys |
+| `Services/OMLXClient.swift` | `GET /v1/models`, `POST /v1/chat/completions`, streaming, multimodal JPEG messages, global FIFO cancellation-safe `InferenceGate` actor, thinking-mode toggle with automatic retry fallback, and JSON recovery from `reasoning_content` |
+| `Services/AIPlanner.swift` | Builds context-budgeted prompt, attaches up to 2 low-confidence scanned pages (120 DPI JPEG) when a local vision model is configured (with fallback to the text model), extracts/decodes JSON, validates, retries once with findings, and implements read-only `analyzeDocument` |
+| `Services/PromptLibrary.swift` | Loads `Resources/Prompts/*.txt`, computes character budget from context length and `maxTokens`, and prioritizes pages matching query tokens or explicit page references across the document |
+| `Services/ModificationPlanValidator.swift` | Rejects unknown operations, unknown keys, malformed/out-of-range pages, deleting all pages, invalid rectangles/margins/opacity/regex/parameters, unauthorized `merge_documents` paths, and mutating ops on permission-restricted PDFs; warns on unresolved or ambiguous targets, signatures, and low-confidence OCR |
+| `Services/PlanExecutionService.swift` | Sends the approved plan and safety limits to the engine, re-verifies that the source PDF SHA-256 is unchanged post-execution, runs visual comparison with overlay previews, and writes full `report.json` output |
+| `Services/PythonBridge.swift` | JSON-over-stdio transport using `~/Library/Application Support/AairaPDFStudio/python-env` by default (with automatic fallback to legacy `~/Library/Application Support/AIPDFEditor/python-env` and optional user override) |
+| `Services/ProcessRunner.swift` | Safe `Process` execution: argument arrays, Homebrew `PATH`, cancellation-safe bounded concurrency (`1...8`), timeout handling with thread-safe exit synchronization |
+| `Services/PDFInspectionService.swift` | Wraps `inspect` with SHA-256 disk caching, disk-space checks, PDF size/page limits, and restriction/damage/QPDF warnings |
+| `Services/OCRService.swift` | Apple Vision `VNRecognizeTextRequest` and Tesseract bridge, top-left PDF coordinate conversion (`visionRectToPDFTopLeft`), rotation-safe rasterization with megapixel cap, CoreImage preprocessing (grayscale, contrast, denoise), word/line boxes, confidence scores, and JPEG data-URL rendering for vision fallback |
+| `Services/PDFValidationService.swift` | Wraps `validate`, `validate_plan`, and `compare` (including diff overlay preview output) |
+| `Services/DependencyManager.swift` | Discovers CLI tools (including Poppler's `pdffonts` and `pdftocairo`), checks Python `>= 3.11` (flagging older runtimes as outdated), probes required and optional Python packages (`cv2`, `pytesseract`, `skimage`), and surfaces active/legacy venv status |
+| `Services/WorkspaceManager.swift` | Configurable working directory, per-job private directories, SHA-256 inspection and OCR disk caches (`caches/inspect/`, `caches/ocr/`), free disk space check, `mach_task_basic_info` memory readout, integrity hashing, and unified cleanup |
+| `Models/*` | Codable models for documents, settings, plans (capturing unknown keys), operations catalog (25 operations), OCR words/lines/results, validation, and comparison |
 
-UI is three columns: `DocumentSidebar` (pages, metadata, history),
-`PDFWorkspaceView`/`PDFViewer` (PDFKit via `NSViewRepresentable`, compare mode),
-`AIEditorPanel` (instruction, plan review, progress, logs). Settings is a
-separate scene.
+UI is three columns: `DocumentSidebar` (open documents switcher, Merge action,
+pages, metadata, applied edit steps, retry inspection, memory readout),
+`PDFWorkspaceView`/`PDFViewer` (PDFKit via `NSViewRepresentable` with `NSCache`
+thumbnails and **Original / Modified / Compare / Diff** modes), and
+`AIEditorPanel` (instruction, **Analyze** output, plan review, signature /
+low-confidence confirmation alert, validation status with re-validate link,
+side outputs, progress, and logs). Settings is a separate scene exposing AI,
+streaming, custom Python virtual environment, OCR engine and preprocessing,
+compression mode (`lossless` / `balanced`), working directory, safety limits,
+dependency status, and history clearing.
 
 ### Configuration
 
-`AIConfig` (in `Models/AIModel.swift`) holds base URL, model ids, temperature,
-token limit, timeout, structured-output toggle. `SettingsStore` persists it in
-`UserDefaults`; the API key, when present, lives in the Keychain. The URL is
-validated against loopback/`.local` while `localOnlyNetworking` is on.
+`AIConfig` (in `Models/AIModel.swift`) holds base URL, user-selected model IDs
+(empty by default until discovered via `/v1/models`), temperature, token limit,
+context length, timeout, streaming flag, and structured-output toggle.
+`SettingsStore` persists preferences in `UserDefaults`, synchronizes
+`AppLogger.storeDocumentText`, and stores any optional API key in the Keychain.
+The base URL is restricted to loopback/`.local` hosts while
+`localOnlyNetworking` is enabled.
 
 ### Python engine (`Resources/Python`)
 
 | File | Responsibility |
 | --- | --- |
-| `main.py` | stdio protocol and command dispatch: `doctor`, `catalog`, `inspect`, `extract_text`, `extract_tables`, `ocr`, `locate`, `execute`, `validate`, `compare`, `render`, `calc` |
-| `common.py` | Tool discovery, `run_tool` (argv only), page-spec parsing, path sanitisation, SHA-256 |
-| `inspect_pdf.py` | Page classification, boxes, fonts, images, forms, TOC, permissions, signatures |
-| `ocr_engine.py` | Tesseract TSV → lines/words with PDF-point rectangles, native-then-OCR `locate_text` |
-| `operations.py` | The operation registry. Each operation is an explicit function with a fixed parameter contract |
-| `validate_pdf.py` | QPDF `--check`, `pdfinfo`, page count/size, absent/present text (native or OCR), rotations, render check |
-| `compare_pdf.py` | Rasterised pixel diff, changed regions, preview overlays, page rendering |
-| `calculations.py` | Decimal money math, Indian/international grouping, amount in words, taxes, round-off, reconciliation |
+| `main.py` | stdio protocol, `[PROGRESS]` emission, permission/path/disk-space enforcement, `validate_plan` preflight, and command dispatch: `doctor`, `catalog`, `inspect`, `validate_plan`, `extract_text`, `extract_tables`, `ocr`, `locate`, `execute`, `validate`, `compare`, `render`, `calc` |
+| `schemas.py` | Strict plan validation for all 25 allowed operation types and their allowed keys using Pydantic v2 with `jsonschema` and stdlib fallback |
+| `common.py` | Tool discovery, `run_tool` (argv only), stricter page-spec and color parsing, `sanitize_path` (with optional `allowed_roots`), disk-space and PDF size/page/pixel limits, log sanitization, `[PROGRESS]` emission, SHA-256 |
+| `inspect_pdf.py` | Single-pass page classification, orientation, boxes, fonts, images, annotations, links, forms, TOC, permissions, signatures, per-page damage isolation (`damaged` / `corrupted_pdf`), optional `pikepdf` cross-check, and secondary verification (`pdfinfo`, `qpdf --check`, `pdffonts`) |
+| `ocr_engine.py` | DPI/megapixel-guarded PNG rendering, optional image preprocessing, Tesseract TSV → lines/words with PDF-point rectangles, native-then-OCR `locate_text` with strict `exact` word-span matching |
+| `operations.py` | Registry of 25 explicit operations (including `redact_region`, `extract_text`, `extract_tables`, `run_ocr`, `convert_amount_to_words`, and `generate_corrected_draft`), Base-14 bold/italic font selection, editable-by-default `fill_form` (flatten opt-in), `lossless` vs `balanced` `compress`, job-bounded side outputs, and gated `merge_documents` path checks |
+| `validate_pdf.py` | QPDF `--check`, `pdfinfo` exit/page-count verification, font table readability, per-page sizes, absent/present text (native or OCR with language support), cumulative rotations, unchanged-page text hashes, calculation reconciliations, signature-mutation warnings, render check, counts, duration, and original SHA-256 |
+| `compare_pdf.py` | Rasterised pixel diff, connected-tile diff regions (up to 32 per page), pixel dimensions, blended crimson `diff-page-XXX.png` overlays, and optional `scikit-image` SSIM (`ssim_available`, `min_ssim`) |
+| `calculations.py` | `Decimal` money math, penny-drift-free CGST/SGST splits, VAT mode, deferred total rounding and selectable rounding modes (`half_up`, `half_even`, `down`), `tax_by_rate`, `page_subtotals`, `expected_total` reconciliation, Indian/international grouping, and amount-in-words (including singular `"paisa"`) |
 
 The engine has no network code. It accepts only absolute paths, refuses `/`, the
-home directory and the source path as output, and never evaluates strings as
-code.
+home directory, job-directory escapes, and overwriting the source PDF, blocks
+mutating operations on encrypted PDFs without modify permission, and never
+evaluates strings as code.
 
 ## Request/response protocol
 
@@ -80,19 +94,22 @@ Request (stdin, one JSON object):
 ```json
 {
   "command": "execute",
-  "pdf": "/Users/me/Library/Application Support/AIPDFEditor/jobs/<uuid>/source.pdf",
-  "output": "/Users/me/Library/Application Support/AIPDFEditor/jobs/<uuid>/modified.pdf",
+  "pdf": "/Users/me/Library/Application Support/AairaPDFStudio/jobs/<uuid>/source.pdf",
+  "output": "/Users/me/Library/Application Support/AairaPDFStudio/jobs/<uuid>/modified.pdf",
   "args": {
+    "schema_version": "1.0",
     "operations": [{"type": "remove_text", "target_text": "DRAFT", "pages": "all"}],
-    "job_dir": "/Users/me/Library/Application Support/AIPDFEditor/jobs/<uuid>",
+    "job_dir": "/Users/me/Library/Application Support/AairaPDFStudio/jobs/<uuid>",
     "ocr_language": "eng",
-    "image_quality": 92
+    "compression_level": "lossless",
+    "image_quality": 92,
+    "allow_user_paths": false
   },
   "requestID": "..."
 }
 ```
 
-Response (stdout, exactly one object; diagnostics go to stderr):
+Response (stdout, exactly one object; progress markers and diagnostics go to stderr):
 
 ```json
 {"ok": true, "command": "execute", "data": { ... }, "error": null, "duration_ms": 4210.5}
@@ -118,40 +135,49 @@ The model returns JSON such as:
 }
 ```
 
-Decoding tolerates code fences and prose. Validation runs before anything is
-executed; a plan with blocking errors is sent back to the model exactly once with
-the findings, and the repaired plan must not add new errors. Execution happens
-only from the reviewed, validated plan.
+Decoding tolerates code fences and surrounding prose while preserving any
+unknown fields on each operation so validation can reject them explicitly.
+Swift validation runs first; a plan with blocking errors is sent back to the
+model once with the findings, and the accepted plan is also checked by Python's
+`validate_plan` command before the user applies it.
+
+## Undo and redo
+
+Applied plans are stored as a sequence of discrete steps (`appliedPlans`). Undo
+and redo replay the surviving prefix cumulatively from the unmodified source PDF
+using combined plans with step-prefixed operation IDs (`step-<n>-<id>`), rolling
+back local UI state if replay fails.
 
 ## Scanned documents
 
-For image-only pages, `locate_text` renders the page at 300 dpi, runs Tesseract,
-matches lines case-insensitively with normalised whitespace, and converts the
-pixel boxes back to PDF points. `remove_text` then applies a **true pixel
-redaction** (`PDF_REDACT_IMAGE_PIXELS`) so the underlying pixels are erased, not
-covered. Because pixel redaction rewrites the touched image, only those images
-are re-encoded (JPEG, quality 92) to keep output sizes close to the original.
+For image-only pages, inspection triggers OCR using the preferred engine (Apple
+Vision or Tesseract, with fallback when the primary fails). During Python
+execution, `locate_text` renders the page (capped by the configured megapixel
+limit), applies optional preprocessing, runs Tesseract, matches exact spans or
+normalized phrases, and maps pixel boxes back to PDF points. `remove_text` and
+`redact_region` apply **true pixel redaction** (`PDF_REDACT_IMAGE_PIXELS`) so
+underlying pixels are erased rather than covered. Only touched images are
+re-encoded to keep output sizes close to the original.
 
-Verification re-renders the redacted region and OCRs it, so a passing check means
-the text is genuinely gone.
+Verification re-renders affected pages and checks absent/present text with OCR
+using the requested language.
 
 ## Threading and performance
 
-- Swift concurrency throughout: services are actors, UI state is `@MainActor`.
-- A single inference request at a time by default; reasoning and vision models
-  are selected separately but not required to be resident together.
-- Page thumbnails and renders are generated lazily; OCR is page-scoped.
-- Engine calls are one-shot processes (no resident daemon) with explicit
-  timeouts (inspect 120 s, execute 900 s).
+- Swift concurrency with targeted strict checking (`SWIFT_STRICT_CONCURRENCY = targeted`): services are actors, UI state is `@MainActor`, and active UI operations run under a tracked cancellable task handle.
+- `InferenceGate` serializes model requests FIFO with cancellation safety so reasoning and vision models do not contend for local unified memory.
+- `ProcessRunner` bounds concurrent subprocesses (`1...8`).
+- Inspection and OCR outputs are cached on disk keyed by source SHA-256 (and OCR settings), and sidebar thumbnails live in a bounded `NSCache` (150 items / 64 MB).
+- Engine calls are one-shot processes (no resident daemon) with explicit timeouts.
 
 ## Extending
 
-Add an operation in three places:
+Add an operation in four places:
 
-1. `operations.py`: `@operation("name")` handler + metadata entry.
-2. `OperationCatalog.swift`: parameter schema and prompt description.
-3. `ModificationPlanValidator.swift`: parameter validation (page bounds,
-   required fields, safety rules).
+1. `Resources/Python/operations.py`: `@operation("name")` handler + enriched metadata entry.
+2. `Resources/Python/schemas.py`: add the operation name to `ALLOWED_OPERATION_TYPES` and its contract to `OPERATION_ALLOWED_FIELDS`.
+3. `AairaPDFStudio/Models/OperationCatalog.swift`: parameter schema and prompt description.
+4. `AairaPDFStudio/Services/ModificationPlanValidator.swift`: parameter validation (page bounds, required fields, safety rules).
 
-No UI or planner changes are needed; the model learns the operation from the
-catalog table injected into the system prompt.
+No UI changes are needed; the model learns the operation from the catalog
+injected into the system prompt.

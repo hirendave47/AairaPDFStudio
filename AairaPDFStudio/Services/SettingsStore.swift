@@ -37,7 +37,10 @@ struct KeychainStore {
 @MainActor
 final class SettingsStore: ObservableObject {
     @Published var settings: AppSettings {
-        didSet { persist() }
+        didSet {
+            AppLogger.storeDocumentText = settings.storeDocumentTextInLogs
+            persist()
+        }
     }
 
     private let defaultsKey = "aaira.settings.v1"
@@ -54,9 +57,7 @@ final class SettingsStore: ObservableObject {
             fresh.ai.apiKey = KeychainStore.get(account: apiKeyAccount) ?? ""
             settings = fresh
         }
-        if settings.ai.reasoningModel.isEmpty {
-            settings.ai.reasoningModel = "unsloth_Qwen4-35B-A3B-UD-MLX-4bit"
-        }
+        AppLogger.storeDocumentText = settings.storeDocumentTextInLogs
     }
 
     func persist() {

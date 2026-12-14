@@ -1,3 +1,4 @@
+import AppKit
 import PDFKit
 import SwiftUI
 
@@ -8,52 +9,150 @@ struct PDFWorkspaceView: View {
     @State private var isDropTargeted = false
     @State private var showImporter = false
 
+    private var activePageCount: Int {
+        switch state.viewerMode {
+        case .modified:
+            return state.modifiedDocument?.pageCount ?? state.document?.pageCount ?? 0
+        default:
+            return state.document?.pageCount ?? 0
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if state.document == nil {
                 EmptyWorkspaceView(isTargeted: $isDropTargeted) { showImporter = true }
                     .padding()
-                    .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                        handleDrop(providers)
-                    }
             } else {
-                if state.comparisonMode, state.modifiedDocument != nil {
-                    comparisonHeader
-                    HSplitView {
-                        panel(title: "Original", subtitle: originalSubtitle, document: state.document,
-                              role: .primary, tint: .secondary)
-                        panel(title: "Modified", subtitle: modifiedSubtitle,
-                              document: state.modifiedDocument, role: .secondary, tint: .green)
-                    }
-                } else {
-                    PDFKitView(document: state.document, currentPage: $state.currentPage,
-                               proxy: proxy, role: .primary)
-                        .overlay(alignment: .topTrailing) {
-                            if state.executionResult != nil {
-                                Badge(text: "Previewing modified output", color: .green)
-                                    .padding(10)
-                            }
-                        }
+                if state.modifiedDocument != nil {
+                    modeBanner
                 }
+                viewerContent
                 Divider()
                 viewerBar
             }
         }
+        .overlay {
+            if isDropTargeted && state.document != nil {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay {
+                        Label("Drop PDF to open", systemImage: "arrow.down.doc.fill")
+                            .font(.headline)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .padding(16)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers)
+        }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.pdf],
-                      allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                state.importDocument(url: url)
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result, let first = urls.first {
+                for url in urls {
+                    let std = url.standardizedFileURL
+                    if !state.openDocuments.contains(std) { state.openDocuments.append(std) }
+                }
+                state.importDocument(url: first)
             }
         }
         .onChange(of: state.currentPage) { _, newValue in
             proxy.goToPage(newValue)
         }
-        .onChange(of: state.comparisonMode) { _, enabled in
-            if enabled, let primary = proxy.primary, let secondary = proxy.secondary {
+        .onChange(of: state.viewerMode) { _, mode in
+            if mode == .compare, let primary = proxy.primary, let secondary = proxy.secondary {
                 sync.bind(primary, secondary)
+            } else {
+                sync.unbind()
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    @ViewBuilder
+    private var viewerContent: some View {
+        switch state.viewerMode {
+        case .original:
+            PDFKitView(document: state.document, currentPage: $state.currentPage,
+                       proxy: proxy, role: .primary)
+        case .modified:
+            PDFKitView(document: state.modifiedDocument ?? state.document,
+                       currentPage: $state.currentPage,
+                       proxy: proxy, role: .primary)
+                .overlay(alignment: .topTrailing) {
+                    if state.modifiedDocument != nil {
+                        Badge(text: state.validationReport?.failed == true
+                              ? "Modified output (validation failed)"
+                              : "Modified output",
+                              color: state.validationReport?.failed == true ? .red : .green)
+                            .padding(10)
+                    }
+                }
+        case .compare:
+            HSplitView {
+                panel(title: "Original", subtitle: originalSubtitle, document: state.document,
+                      role: .primary, tint: .secondary)
+                panel(title: "Modified", subtitle: modifiedSubtitle,
+                      document: state.modifiedDocument, role: .secondary,
+                      tint: state.validationReport?.failed == true ? .red : .green)
+            }
+        case .diff:
+            diffOverlayView
+        }
+    }
+
+    @ViewBuilder
+    private var diffOverlayView: some View {
+        let pageDiff = state.executionResult?.comparison?.pageInfo(for: state.currentPage)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("Visual diff · Page \(state.currentPage)")
+                    .font(.caption.weight(.semibold))
+                if let pct = pageDiff?.differencePercent {
+                    Badge(text: String(format: "%.2f%% pixels changed", pct),
+                          color: pct > 0 ? .orange : .green)
+                }
+                if let regions = pageDiff?.regions, !regions.isEmpty {
+                    Badge(text: "\(regions.count) region(s)", color: .red)
+                }
+                if let ssim = pageDiff?.ssim {
+                    Badge(text: String(format: "SSIM %.4f", ssim), color: .blue)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            if let path = pageDiff?.diffPreview,
+               let image = NSImage(contentsOfFile: path) {
+                ScrollView([.horizontal, .vertical]) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .padding(16)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityLabel("Visual difference overlay for page \(state.currentPage)")
+                }
+            } else if let reason = pageDiff?.changeReason, !reason.isEmpty {
+                ContentUnavailableView(
+                    "Diff image unavailable",
+                    systemImage: "square.on.square.dashed",
+                    description: Text("Page \(state.currentPage): \(reason.replacingOccurrences(of: "_", with: " ")).")
+                )
+            } else {
+                ContentUnavailableView(
+                    "No visual difference on page \(state.currentPage)",
+                    systemImage: "checkmark.circle",
+                    description: Text("Crimson highlight overlays are generated for pages whose rendered pixels changed.")
+                )
+            }
+        }
     }
 
     private var originalSubtitle: String {
@@ -84,23 +183,25 @@ struct PDFWorkspaceView: View {
         .frame(minWidth: 260)
     }
 
-    private var comparisonHeader: some View {
+    private var modeBanner: some View {
         HStack(spacing: 10) {
-            Label("Side-by-side comparison", systemImage: "rectangle.split.2x1")
-                .font(.caption.weight(.semibold))
+            Picker("Viewer mode", selection: $state.viewerMode) {
+                ForEach(ViewerMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 310)
+            .accessibilityLabel("Document view mode")
+
             if let comparison = state.executionResult?.comparison {
                 Text(comparison.summaryText)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Spacer()
-            Button {
-                state.comparisonMode = false
-            } label: {
-                Label("Show modified only", systemImage: "rectangle")
-                    .font(.caption)
-            }
-            .buttonStyle(.link)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -115,28 +216,44 @@ struct PDFWorkspaceView: View {
                 .buttonStyle(.borderless)
                 .disabled(state.currentPage <= 1)
                 .help("Previous page")
+                .accessibilityLabel("Previous page")
 
-            Text("Page \(state.currentPage) of \(state.document?.pageCount ?? 0)")
+            Text("Page \(state.currentPage) of \(activePageCount)")
                 .font(.caption.monospacedDigit())
                 .frame(minWidth: 96)
 
             Button {
-                state.currentPage = min(state.document?.pageCount ?? 1, state.currentPage + 1)
+                state.currentPage = min(max(1, activePageCount), state.currentPage + 1)
             } label: { Image(systemName: "chevron.right") }
                 .buttonStyle(.borderless)
-                .disabled(state.currentPage >= (state.document?.pageCount ?? 1))
+                .disabled(state.currentPage >= max(1, activePageCount))
                 .help("Next page")
+                .accessibilityLabel("Next page")
 
             Divider().frame(height: 14)
 
             Button { proxy.zoomOut() } label: { Image(systemName: "minus.magnifyingglass") }
-                .buttonStyle(.borderless).help("Zoom out")
+                .buttonStyle(.borderless)
+                .disabled(state.viewerMode == .diff)
+                .help("Zoom out")
+                .accessibilityLabel("Zoom out")
             Button { proxy.zoomIn() } label: { Image(systemName: "plus.magnifyingglass") }
-                .buttonStyle(.borderless).help("Zoom in")
+                .buttonStyle(.borderless)
+                .disabled(state.viewerMode == .diff)
+                .help("Zoom in")
+                .accessibilityLabel("Zoom in")
             Button("Fit Width") { proxy.fitWidth() }
-                .buttonStyle(.borderless).font(.caption).help("Fit width")
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .disabled(state.viewerMode == .diff)
+                .help("Fit page width")
+                .accessibilityLabel("Fit page width")
             Button("Fit Page") { proxy.fitPage() }
-                .buttonStyle(.borderless).font(.caption).help("Fit page")
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .disabled(state.viewerMode == .diff)
+                .help("Fit whole page")
+                .accessibilityLabel("Fit whole page")
 
             Spacer()
 
@@ -148,10 +265,11 @@ struct PDFWorkspaceView: View {
                 }
             }
             if let ocr = state.ocrResults[state.currentPage] {
-                Badge(text: "OCR \(Int(ocr.averageConfidence * 100))%", color: .blue)
+                Badge(text: "\(ocr.engineDisplayName) \(Int(ocr.averageConfidence * 100))%",
+                      color: ocr.isLowConfidence ? .orange : .blue)
             }
             Toggle(isOn: Binding(
-                get: { state.comparisonMode },
+                get: { state.viewerMode == .compare },
                 set: { state.comparisonMode = $0 && state.modifiedDocument != nil }
             )) {
                 Label("Compare", systemImage: "rectangle.split.2x1").font(.caption)
@@ -159,6 +277,7 @@ struct PDFWorkspaceView: View {
             .toggleStyle(.button)
             .disabled(state.modifiedDocument == nil)
             .help("Show the original and corrected output side by side")
+            .accessibilityLabel("Toggle side-by-side comparison")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -166,11 +285,20 @@ struct PDFWorkspaceView: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first else { return false }
-        _ = provider.loadObject(ofClass: URL.self) { url, _ in
-            guard let url else { return }
-            Task { @MainActor in
-                state.importDocument(url: url)
+        let matching = providers.filter { $0.canLoadObject(ofClass: URL.self) }
+        guard !matching.isEmpty else { return false }
+        for (index, provider) in matching.enumerated() {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url, url.pathExtension.lowercased() == "pdf" else { return }
+                Task { @MainActor in
+                    let std = url.standardizedFileURL
+                    if !state.openDocuments.contains(std) {
+                        state.openDocuments.append(std)
+                    }
+                    if index == 0 {
+                        state.importDocument(url: std)
+                    }
+                }
             }
         }
         return true

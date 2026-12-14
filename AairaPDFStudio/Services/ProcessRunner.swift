@@ -21,6 +21,23 @@ struct ProcessExecutionError: LocalizedError, Sendable {
     }
 }
 
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func set() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+
+    var value: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+}
+
 /// Resume-once bridge between a `Process` termination handler and the async
 /// caller. The handler may fire before the continuation is installed.
 private final class ExitBox: @unchecked Sendable {
@@ -49,12 +66,61 @@ private final class ExitBox: @unchecked Sendable {
     }
 }
 
-/// Executes command-line tools with an explicit argument array, timeout and
-/// cancellation. Never builds a shell string and never interprets documents.
+/// Executes command-line tools with an explicit argument array, bounded
+/// concurrency, timeout, and cancellation. Never builds a shell string.
 actor ProcessRunner {
     static let shared = ProcessRunner()
 
+    private var maxConcurrent: Int = 2
+    private var activeCount: Int = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
     private var running: [UUID: Process] = [:]
+
+    func setMaxConcurrent(_ limit: Int) {
+        maxConcurrent = max(1, min(8, limit))
+        drainWaiters()
+    }
+
+    private func acquireSlot() async throws {
+        try Task.checkCancellation()
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if activeCount < maxConcurrent {
+                    activeCount += 1
+                    continuation.resume()
+                } else {
+                    waiters.append((waiterID, continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let entry = waiters.remove(at: index)
+            entry.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func releaseSlot() {
+        activeCount = max(0, activeCount - 1)
+        drainWaiters()
+    }
+
+    private func drainWaiters() {
+        while activeCount < maxConcurrent, !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            activeCount += 1
+            next.continuation.resume()
+        }
+    }
 
     func run(executable: String,
              arguments: [String] = [],
@@ -66,6 +132,9 @@ actor ProcessRunner {
                                 message: "Executable not found: \(executable)",
                                 details: nil)
         }
+
+        try await acquireSlot()
+        defer { releaseSlot() }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -87,9 +156,6 @@ actor ProcessRunner {
         running[identifier] = process
         defer { running[identifier] = nil }
 
-        // `Process.waitUntilExit()` can block forever when a very fast child
-        // exits before the wait is installed on a background queue. A
-        // termination handler installed *before* `run()` cannot miss the exit.
         let exitBox = ExitBox()
         process.terminationHandler = { finished in
             exitBox.finish(finished.terminationStatus)
@@ -99,7 +165,6 @@ actor ProcessRunner {
         do {
             try process.run()
         } catch {
-            running[identifier] = nil
             throw EngineFailure(code: "spawn_failed",
                                 message: "Could not launch \(executable): \(error.localizedDescription)",
                                 details: nil)
@@ -113,11 +178,11 @@ actor ProcessRunner {
         async let stdoutData = Self.readAll(stdoutPipe.fileHandleForReading)
         async let stderrData = Self.readAll(stderrPipe.fileHandleForReading)
 
-        var timedOut = false
+        let timedOut = LockedFlag()
         let timeoutTask = Task {
             try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
             if !Task.isCancelled, process.isRunning {
-                timedOut = true
+                timedOut.set()
                 process.terminate()
             }
         }
@@ -142,7 +207,7 @@ actor ProcessRunner {
             stderr: stderrText,
             duration: duration,
             cancelled: Task.isCancelled,
-            timedOut: timedOut
+            timedOut: timedOut.value
         )
     }
 

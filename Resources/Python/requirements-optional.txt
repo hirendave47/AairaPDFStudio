@@ -1,0 +1,5 @@
+# Aaira PDF Studio – optional advanced Python dependencies
+# Install with: Scripts/install_dependencies.sh --with-optional
+opencv-python-headless
+pytesseract
+scikit-image

@@ -22,14 +22,19 @@ final class DependencyManager: ObservableObject {
     @Published private(set) var lastChecked: Date?
     @Published private(set) var pythonExecutable: String = ""
     @Published private(set) var engineAvailable = false
+    @Published private(set) var usingLegacyVirtualEnv = false
     @Published private(set) var lastError: String?
 
     var missingRequired: [Dependency] {
-        dependencies.filter { $0.required && ($0.status == .missing || $0.status == .error) }
+        dependencies.filter {
+            $0.required && ($0.status == .missing || $0.status == .error || $0.status == .outdated)
+        }
     }
 
     var missingOptional: [Dependency] {
-        dependencies.filter { !$0.required && ($0.status == .missing || $0.status == .error) }
+        dependencies.filter {
+            !$0.required && ($0.status == .missing || $0.status == .error || $0.status == .outdated)
+        }
     }
 
     var isReady: Bool { missingRequired.isEmpty }
@@ -39,7 +44,9 @@ final class DependencyManager: ObservableObject {
         ("pdfinfo", true, "brew install poppler", "-v"),
         ("pdftotext", true, "brew install poppler", "-v"),
         ("pdfimages", false, "brew install poppler", "-v"),
+        ("pdffonts", false, "brew install poppler", "-v"),
         ("pdftoppm", false, "brew install poppler", "-v"),
+        ("pdftocairo", false, "brew install poppler", "-v"),
         ("pdfsig", false, "brew install poppler", "-v"),
         ("tesseract", true, "brew install tesseract", "--version"),
         ("ocrmypdf", false, "brew install ocrmypdf", "--version"),
@@ -48,79 +55,99 @@ final class DependencyManager: ObservableObject {
         ("magick", false, "brew install imagemagick", "-version")
     ]
 
-    private let packageSpecs: [(name: String, label: String, required: Bool)] = [
-        ("pymupdf", "PyMuPDF", true),
-        ("pikepdf", "pikepdf", false),
-        ("pypdf", "pypdf", false),
-        ("pdfplumber", "pdfplumber", false),
-        ("PIL", "Pillow", true),
-        ("numpy", "NumPy", true),
-        ("reportlab", "ReportLab", false),
-        ("pydantic", "Pydantic", true),
-        ("jsonschema", "jsonschema", false),
-        ("num2words", "num2words", false),
-        ("fontTools", "fonttools", false)
+    private let packageSpecs: [(name: String, label: String, required: Bool, hint: String)] = [
+        ("pymupdf", "PyMuPDF", true, "Run Scripts/install_dependencies.sh"),
+        ("pikepdf", "pikepdf", false, "Run Scripts/install_dependencies.sh"),
+        ("pypdf", "pypdf", false, "Run Scripts/install_dependencies.sh"),
+        ("pdfplumber", "pdfplumber", false, "Run Scripts/install_dependencies.sh"),
+        ("PIL", "Pillow", true, "Run Scripts/install_dependencies.sh"),
+        ("numpy", "NumPy", true, "Run Scripts/install_dependencies.sh"),
+        ("reportlab", "ReportLab", false, "Run Scripts/install_dependencies.sh"),
+        ("pydantic", "Pydantic", true, "Run Scripts/install_dependencies.sh"),
+        ("jsonschema", "jsonschema", false, "Run Scripts/install_dependencies.sh"),
+        ("num2words", "num2words", false, "Run Scripts/install_dependencies.sh"),
+        ("fontTools", "fonttools", false, "Run Scripts/install_dependencies.sh"),
+        ("cv2", "OpenCV", false, "Run Scripts/install_dependencies.sh --with-optional"),
+        ("pytesseract", "pytesseract", false, "Run Scripts/install_dependencies.sh --with-optional"),
+        ("skimage", "scikit-image", false, "Run Scripts/install_dependencies.sh --with-optional")
     ]
 
-    func refresh(pythonPreference: String?) async {
+    func refresh(pythonPreference: String?, virtualEnvPreference: String? = nil) async {
         guard !isChecking else { return }
         isChecking = true
         lastError = nil
         defer { isChecking = false; lastChecked = Date() }
 
-        let python = PythonBridge.resolvePythonExecutable(preferred: pythonPreference)
+        let python = PythonBridge.resolvePythonExecutable(preferred: pythonPreference,
+                                                          virtualEnv: virtualEnvPreference)
         pythonExecutable = python
         engineAvailable = PythonBridge.resolveEngineScript() != nil
+        let venv = PythonBridge.virtualEnvironmentStatus(customVenv: virtualEnvPreference)
+        usingLegacyVirtualEnv = venv.isLegacy && python == venv.path
 
         var results: [Dependency] = []
 
+        let pyExists = FileManager.default.isExecutableFile(atPath: python)
+        let pyVer = pyExists ? await Self.pythonVersion(python) : nil
+        let pyStatus: Status
+        let pyHint: String
+        if !pyExists {
+            pyStatus = .missing
+            pyHint = "Install with: brew install python"
+        } else if let pyVer, !Self.isPythonSupported(pyVer) {
+            pyStatus = .outdated
+            pyHint = "Python 3.11 or newer is required (brew install python)."
+        } else {
+            pyStatus = .ready
+            pyHint = "Install with: brew install python"
+        }
+
         results.append(Dependency(
             id: "python", name: "Python 3", kind: "environment", required: true,
-            path: python,
-            version: await Self.pythonVersion(python),
-            status: FileManager.default.isExecutableFile(atPath: python) ? .ready : .missing,
-            hint: "Install with: brew install python"))
+            path: python, version: pyVer, status: pyStatus, hint: pyHint
+        ))
 
         results.append(Dependency(
             id: "engine", name: "PDF engine scripts", kind: "environment", required: true,
             path: PythonBridge.resolveEngineScript()?.path,
             version: engineAvailable ? "bundled" : nil,
             status: engineAvailable ? .ready : .missing,
-            hint: "Reinstall the application; the Python engine resources are missing."))
+            hint: "Reinstall the application; the Python engine resources are missing."
+        ))
 
+        let venvVersion: String? = venv.exists ? (venv.isCustom ? "custom" : (venv.isLegacy ? "legacy fallback" : "primary")) : nil
+        let venvHint = venv.isLegacy
+            ? "Using existing legacy AIPDFEditor environment; run Scripts/install_dependencies.sh to migrate to AairaPDFStudio."
+            : "Run Scripts/install_dependencies.sh"
         results.append(Dependency(
             id: "venv", name: "Dedicated virtual environment", kind: "environment", required: true,
-            path: PythonBridge.defaultVirtualEnvironmentPython.path,
-            version: nil,
-            status: FileManager.default.isExecutableFile(atPath: PythonBridge.defaultVirtualEnvironmentPython.path)
-                ? .ready : .missing,
-            hint: "Run Scripts/install_dependencies.sh"))
+            path: venv.path, version: venvVersion,
+            status: venv.exists ? .ready : .missing,
+            hint: venvHint
+        ))
 
         for spec in toolSpecs {
             let path = Self.findTool(spec.name)
-            var status: Status = path == nil ? .missing : .ready
-            var version: String?
-            if let path {
-                version = await Self.version(of: path, argument: spec.versionArgument)
-            }
-            if path == nil { status = .missing }
+            let status: Status = path == nil ? .missing : .ready
+            let version = path != nil ? await Self.version(of: path!, argument: spec.versionArgument) : nil
             results.append(Dependency(
                 id: "tool:\(spec.name)", name: spec.name, kind: "tool", required: spec.required,
-                path: path, version: version, status: status, hint: spec.hint))
+                path: path, version: version, status: status, hint: spec.hint
+            ))
         }
 
         if engineAvailable,
            let doctor = try? await PythonBridge.shared.doctor(pythonExecutable: python) {
             if let packages = doctor["packages"]?.objectValue {
                 for spec in packageSpecs {
-                    let versionValue = packages[spec.name]
-                    let version = versionValue?.stringValue
+                    let version = packages[spec.name]?.stringValue
                     let installed = version != nil && version != "null"
                     results.append(Dependency(
                         id: "package:\(spec.name)", name: spec.label, kind: "package",
                         required: spec.required, path: nil, version: version,
                         status: installed ? .ready : .missing,
-                        hint: "Run Scripts/install_dependencies.sh"))
+                        hint: spec.hint
+                    ))
                 }
             }
             if let tools = doctor["tools"]?.objectValue {
@@ -140,7 +167,8 @@ final class DependencyManager: ObservableObject {
                 results.append(Dependency(
                     id: "package:\(spec.name)", name: spec.label, kind: "package",
                     required: spec.required, path: nil, version: nil, status: .unknown,
-                    hint: "Run Scripts/install_dependencies.sh"))
+                    hint: spec.hint
+                ))
             }
         }
 
@@ -148,6 +176,15 @@ final class DependencyManager: ObservableObject {
             if first.kind != second.kind { return first.kind < second.kind }
             return first.name.localizedCaseInsensitiveCompare(second.name) == .orderedAscending
         }
+    }
+
+    nonisolated static func isPythonSupported(_ versionString: String, minimumMajor: Int = 3, minimumMinor: Int = 11) -> Bool {
+        let digits = versionString.replacingOccurrences(of: "Python", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = digits.split(separator: ".").compactMap { Int($0.prefix(while: \.isNumber)) }
+        guard parts.count >= 2 else { return true }
+        if parts[0] != minimumMajor { return parts[0] > minimumMajor }
+        return parts[1] >= minimumMinor
     }
 
     private static func findTool(_ name: String) -> String? {

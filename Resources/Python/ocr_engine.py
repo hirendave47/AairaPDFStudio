@@ -2,16 +2,20 @@
 
 Apple Vision is the primary OCR engine inside the app; this module is the
 secondary/verification engine and the only OCR available to the Python engine.
+Optional image preprocessing always runs on a temporary raster copy so the
+original PDF is never altered or degraded.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import tempfile
 
 import pymupdf
 
-from common import EngineError, find_tool, normalize_whitespace, run_tool
+from common import (EngineError, MAX_IMAGE_PIXELS_DEFAULT, find_tool,
+                    normalize_whitespace, run_tool)
 
 
 def tesseract_path() -> str:
@@ -29,17 +33,84 @@ def ocr_available() -> bool:
     return find_tool("tesseract") is not None
 
 
-def render_page_png(page: pymupdf.Page, dpi: int = 300, clip: pymupdf.Rect | None = None) -> str:
-    """Render a page region to a temporary PNG and return its path."""
-    import tempfile
+def render_page_png(page: pymupdf.Page, dpi: int = 300, clip: pymupdf.Rect | None = None,
+                    max_pixels: int = MAX_IMAGE_PIXELS_DEFAULT) -> tuple[str, int]:
+    """Render a page region to a temporary PNG and return ``(path, effective_dpi)``."""
+    target = clip or page.rect
+    scale = max(1.0, float(dpi) / 72.0)
+    est_pixels = abs(target.width * target.height) * scale * scale
+    effective_dpi = max(72, int(round(float(dpi))))
+    if max_pixels > 0 and est_pixels > max_pixels:
+        shrink = (max_pixels / est_pixels) ** 0.5
+        effective_dpi = max(72, int(effective_dpi * shrink))
 
-    pix = page.get_pixmap(dpi=dpi, clip=clip)
+    pix = page.get_pixmap(dpi=effective_dpi, clip=clip)
     handle, path = tempfile.mkstemp(prefix="aaira-ocr-", suffix=".png")
     os.close(handle)
     pix.save(path)
     # Leptonica (used by Tesseract) fails on unresolved symlinked paths such as
     # /tmp/...; always hand it the canonical /private/... location.
-    return os.path.realpath(path)
+    return os.path.realpath(path), effective_dpi
+
+
+def preprocess_image(png_path: str, options: dict | None = None) -> str:
+    """Apply optional non-destructive scan cleanup on a temporary PNG copy.
+
+    Supported boolean/numeric keys in ``options``:
+    ``grayscale``, ``contrast``, ``denoise``, ``rotate`` (degrees), ``deskew``.
+    Returns the canonical path to the newly written temporary PNG (caller owns
+    cleanup), or ``png_path`` unchanged if no option was enabled.
+    """
+    if not options:
+        return png_path
+    wants = any(options.get(k) for k in ("grayscale", "contrast", "denoise", "rotate", "deskew"))
+    if not wants:
+        return png_path
+
+    from PIL import Image, ImageFilter, ImageOps
+
+    image = Image.open(png_path)
+    if options.get("grayscale"):
+        image = ImageOps.grayscale(image)
+    if options.get("contrast"):
+        image = ImageOps.autocontrast(image, cutoff=1)
+    if options.get("denoise"):
+        image = image.filter(ImageFilter.MedianFilter(size=3))
+    rotate_deg = float(options.get("rotate") or 0)
+    if rotate_deg:
+        image = image.rotate(-rotate_deg, expand=True, fillcolor=255 if image.mode == "L" else (255, 255, 255))
+
+    if options.get("deskew"):
+        try:
+            import cv2
+            import numpy as np
+
+            arr = np.array(image.convert("L"))
+            _, thresh = cv2.threshold(arr, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            coords = np.column_stack(np.where(thresh > 0))
+            if len(coords) > 50:
+                angle = cv2.minAreaRect(coords)[-1]
+                if angle < -45:
+                    angle = -(90 + angle)
+                else:
+                    angle = -angle
+                if 0.2 <= abs(angle) <= 15.0:
+                    (h, w) = arr.shape[:2]
+                    matrix = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
+                    raw = np.array(image)
+                    border = 255 if raw.ndim == 2 else (255, 255, 255)
+                    rotated = cv2.warpAffine(raw, matrix, (w, h),
+                                             flags=cv2.INTER_CUBIC,
+                                             borderMode=cv2.BORDER_CONSTANT,
+                                             borderValue=border)
+                    image = Image.fromarray(rotated)
+        except ImportError:
+            pass
+
+    handle, out_path = tempfile.mkstemp(prefix="aaira-ocr-prep-", suffix=".png")
+    os.close(handle)
+    image.save(out_path)
+    return os.path.realpath(out_path)
 
 
 def _tsv_words(png_path: str, psm: int = 6, language: str = "eng") -> list[dict]:
@@ -114,21 +185,45 @@ def _matches(text: str, target: str, mode: str) -> bool:
             return False
     if mode == "contains":
         return needle in haystack
-    return haystack == needle or needle in haystack
+    return haystack == needle
+
+
+def _exact_word_span_rects(line: dict, target: str) -> list[pymupdf.Rect]:
+    """Match an exact sequence of consecutive words inside an OCR line."""
+    needle_tokens = normalize_whitespace(target).lower().split()
+    words = line.get("words") or []
+    if not needle_tokens or len(words) < len(needle_tokens):
+        return []
+    word_tokens = [normalize_whitespace(w["text"]).lower() for w in words]
+    rects: list[pymupdf.Rect] = []
+    span = len(needle_tokens)
+    for start in range(0, len(word_tokens) - span + 1):
+        if word_tokens[start:start + span] == needle_tokens:
+            group = words[start:start + span]
+            x0 = min(w["rect"][0] for w in group)
+            y0 = min(w["rect"][1] for w in group)
+            x1 = max(w["rect"][2] for w in group)
+            y1 = max(w["rect"][3] for w in group)
+            rects.append(pymupdf.Rect(x0, y0, x1, y1))
+    return rects
 
 
 def ocr_page_lines(page: pymupdf.Page, dpi: int = 300, psm: int = 6,
-                   language: str = "eng", clip: pymupdf.Rect | None = None) -> list[dict]:
+                   language: str = "eng", clip: pymupdf.Rect | None = None,
+                   preprocess: dict | None = None) -> list[dict]:
     """OCR a page (or region) and return lines with rectangles in PDF points."""
-    scales = dpi / 72.0
-    png = render_page_png(page, dpi=dpi, clip=clip)
+    png, effective_dpi = render_page_png(page, dpi=dpi, clip=clip)
+    scales = effective_dpi / 72.0
+    processed = png
     try:
-        words = _tsv_words(png, psm=psm, language=language)
+        processed = preprocess_image(png, preprocess)
+        words = _tsv_words(processed, psm=psm, language=language)
     finally:
-        try:
-            os.unlink(png)
-        except OSError:
-            pass
+        for candidate in {png, processed}:
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
 
     result = []
     origin_x = clip.x0 if clip else 0.0
@@ -140,32 +235,36 @@ def ocr_page_lines(page: pymupdf.Page, dpi: int = 300, psm: int = 6,
             origin_x + line["right"] / scales,
             origin_y + line["bottom"] / scales,
         )
+        word_entries = [
+            {
+                "text": w["text"],
+                "rect": [
+                    round(origin_x + w["left"] / scales, 2),
+                    round(origin_y + w["top"] / scales, 2),
+                    round(origin_x + (w["left"] + w["width"]) / scales, 2),
+                    round(origin_y + (w["top"] + w["height"]) / scales, 2),
+                ],
+                "confidence": round(max(0.0, w["confidence"]) / 100.0, 3),
+            }
+            for w in line["words"]
+        ]
+        confidences = [w["confidence"] for w in word_entries]
+        avg_conf = round(sum(confidences) / len(confidences), 3) if confidences else 0.0
         result.append({
             "text": line["text"],
             "rect": [round(rect.x0, 2), round(rect.y0, 2), round(rect.x1, 2), round(rect.y1, 2)],
-            "words": [
-                {
-                    "text": w["text"],
-                    "rect": [
-                        round(origin_x + w["left"] / scales, 2),
-                        round(origin_y + w["top"] / scales, 2),
-                        round(origin_x + (w["left"] + w["width"]) / scales, 2),
-                        round(origin_y + (w["top"] + w["height"]) / scales, 2),
-                    ],
-                    "confidence": round(w["confidence"] / 100.0, 3),
-                }
-                for w in line["words"]
-            ],
+            "confidence": avg_conf,
+            "words": word_entries,
         })
     return result
 
 
 def locate_text(page: pymupdf.Page, target_text: str, mode: str = "exact",
                 padding: float = 2.0, dpi: int = 300, language: str = "eng",
-                clip: pymupdf.Rect | None = None) -> dict:
+                clip: pymupdf.Rect | None = None, preprocess: dict | None = None) -> dict:
     """Locate a text string on a page using native text first, OCR as fallback.
 
-    Returns {"rects": [...], "source": "native"|"ocr"|"none", "lines": [...]}.
+    Returns ``{"rects": [...], "source": "native"|"ocr"|"none", "lines": [...]}``.
     """
     rects: list[pymupdf.Rect] = []
     native_lines: list[dict] = []
@@ -174,7 +273,7 @@ def locate_text(page: pymupdf.Page, target_text: str, mode: str = "exact",
         hits = page.search_for(target_text) if mode != "regex" else []
         if hits:
             rects = [pymupdf.Rect(hit) for hit in hits]
-        elif mode == "regex" or not hits:
+        else:
             for block in page.get_text("dict").get("blocks", []):
                 for line in block.get("lines", []):
                     text = "".join(span.get("text", "") for span in line.get("spans", []))
@@ -194,13 +293,28 @@ def locate_text(page: pymupdf.Page, target_text: str, mode: str = "exact",
     if not ocr_available():
         return {"rects": [], "source": "none", "lines": [], "ocr_available": False}
 
-    lines = ocr_page_lines(page, dpi=dpi, language=language, clip=clip)
-    matched = [line for line in lines if _matches(line["text"], target_text, mode)]
-    expanded = []
-    for line in matched:
-        r = pymupdf.Rect(line["rect"])
-        expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
-                                     r.x1 + padding, r.y1 + padding))
+    lines = ocr_page_lines(page, dpi=dpi, language=language, clip=clip, preprocess=preprocess)
+    matched: list[dict] = []
+    expanded: list[pymupdf.Rect] = []
+    for line in lines:
+        if mode == "exact":
+            if _matches(line["text"], target_text, "exact"):
+                matched.append(line)
+                r = pymupdf.Rect(line["rect"])
+                expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
+                                             r.x1 + padding, r.y1 + padding))
+            else:
+                span_rects = _exact_word_span_rects(line, target_text)
+                if span_rects:
+                    matched.append(line)
+                    for r in span_rects:
+                        expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
+                                                     r.x1 + padding, r.y1 + padding))
+        elif _matches(line["text"], target_text, mode):
+            matched.append(line)
+            r = pymupdf.Rect(line["rect"])
+            expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
+                                         r.x1 + padding, r.y1 + padding))
     return {
         "rects": [[round(v, 2) for v in r] for r in expanded],
         "source": "ocr" if matched else "none",
@@ -210,13 +324,16 @@ def locate_text(page: pymupdf.Page, target_text: str, mode: str = "exact",
     }
 
 
-def ocr_page_text(page_number: int, pdf_path: str, dpi: int = 300, language: str = "eng") -> dict:
+def ocr_page_text(page_number: int, pdf_path: str, dpi: int = 300, language: str = "eng",
+                  preprocess: dict | None = None) -> dict:
     doc = pymupdf.open(pdf_path)
-    if page_number < 1 or page_number > doc.page_count:
-        raise EngineError(f"Page {page_number} out of range", "invalid_page")
-    page = doc[page_number - 1]
-    lines = ocr_page_lines(page, dpi=dpi, language=language)
-    doc.close()
+    try:
+        if page_number < 1 or page_number > doc.page_count:
+            raise EngineError(f"Page {page_number} out of range", "invalid_page")
+        page = doc[page_number - 1]
+        lines = ocr_page_lines(page, dpi=dpi, language=language, preprocess=preprocess)
+    finally:
+        doc.close()
     return {
         "page": page_number,
         "text": "\n".join(line["text"] for line in lines),

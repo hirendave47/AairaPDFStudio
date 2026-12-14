@@ -2,30 +2,57 @@ import AppKit
 import PDFKit
 import SwiftUI
 
-/// Lightweight handle so toolbar controls can drive the AppKit PDFView.
+/// Lightweight handle so toolbar controls can drive the AppKit PDFView instances.
 @MainActor
 final class PDFViewProxy: ObservableObject {
     weak var primary: PDFView?
     weak var secondary: PDFView?
 
-    func zoomIn() { primary?.zoomIn(nil); secondary?.zoomIn(nil) }
-    func zoomOut() { primary?.zoomOut(nil); secondary?.zoomOut(nil) }
+    func zoomIn() {
+        primary?.zoomIn(nil)
+        secondary?.zoomIn(nil)
+    }
+
+    func zoomOut() {
+        primary?.zoomOut(nil)
+        secondary?.zoomOut(nil)
+    }
+
     func fitWidth() {
-        [primary, secondary].compactMap { $0 }.forEach { view in
+        for view in [primary, secondary].compactMap({ $0 }) {
+            guard let page = view.currentPage ?? view.document?.page(at: 0) else { continue }
+            let bounds = page.bounds(for: .cropBox)
+            let rotated = abs(page.rotation) % 180 != 0
+            let pageWidth = max(1, rotated ? bounds.height : bounds.width)
+            let visibleWidth = PDFScrollSync.scrollView(of: view)?.contentView.bounds.width ?? view.bounds.width
+            let available = max(40, visibleWidth - 24)
+            let targetScale = available / pageWidth
             view.autoScales = false
-            view.scaleFactor = view.scaleFactorForSizeToFit
+            view.scaleFactor = min(view.maxScaleFactor, max(view.minScaleFactor, targetScale))
         }
     }
+
     func fitPage() {
-        [primary, secondary].compactMap { $0 }.forEach { $0.autoScales = true }
+        for view in [primary, secondary].compactMap({ $0 }) {
+            view.autoScales = true
+        }
     }
+
     func goToPage(_ number: Int) {
-        guard let view = primary, let document = view.document,
-              number >= 1, number <= document.pageCount,
-              let page = document.page(at: number - 1) else { return }
-        view.go(to: page)
-        secondary?.go(to: page)
+        if let primary, let document = primary.document, document.pageCount > 0 {
+            let clamped = min(max(1, number), document.pageCount)
+            if let page = document.page(at: clamped - 1) {
+                primary.go(to: page)
+            }
+        }
+        if let secondary, let secondaryDocument = secondary.document, secondaryDocument.pageCount > 0 {
+            let clamped = min(max(1, number), secondaryDocument.pageCount)
+            if let secondaryPage = secondaryDocument.page(at: clamped - 1) {
+                secondary.go(to: secondaryPage)
+            }
+        }
     }
+
     func jump(toPage page: Int, rect: CGRect? = nil, zoom: Bool = false) {
         guard let view = primary, let document = view.document,
               page >= 1, page <= document.pageCount,
@@ -35,7 +62,7 @@ final class PDFViewProxy: ObservableObject {
         } else {
             view.go(to: pdfPage)
         }
-        if zoom { view.scaleFactor = min(4, view.scaleFactor * 1.8) }
+        if zoom { view.scaleFactor = min(view.maxScaleFactor, view.scaleFactor * 1.8) }
     }
 }
 
@@ -51,7 +78,7 @@ final class PDFScrollSync: ObservableObject {
         attach(source: second, target: first)
     }
 
-    private static func scrollView(of view: PDFView) -> NSScrollView? {
+    static func scrollView(of view: PDFView) -> NSScrollView? {
         if let scroll = view.documentView?.enclosingScrollView { return scroll }
         for subview in view.subviews {
             if let scroll = subview as? NSScrollView { return scroll }
@@ -61,15 +88,17 @@ final class PDFScrollSync: ObservableObject {
     }
 
     private func attach(source: PDFView, target: PDFView) {
-        guard let sourceScroll = Self.scrollView(of: source),
-              let sourceClip = Optional(sourceScroll.contentView) else { return }
+        guard let sourceScroll = Self.scrollView(of: source) else { return }
+        let sourceClip = sourceScroll.contentView
         sourceClip.postsBoundsChangedNotifications = true
         let observer = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: sourceClip,
-            queue: .main) { [weak self, weak source, weak target] _ in
-                guard let self, !self.isSyncing,
-                      let source, let target,
+            queue: .main
+        ) { [weak self, weak source, weak target] _ in
+            guard let self, let source, let target else { return }
+            MainActor.assumeIsolated {
+                guard !self.isSyncing,
                       let sourceScroll = Self.scrollView(of: source),
                       let targetScroll = Self.scrollView(of: target) else { return }
                 let sourceClip = sourceScroll.contentView
@@ -83,6 +112,7 @@ final class PDFScrollSync: ObservableObject {
                 targetScroll.reflectScrolledClipView(targetClip)
                 DispatchQueue.main.async { self.isSyncing = false }
             }
+        }
         observers.append(observer)
     }
 
@@ -117,7 +147,8 @@ struct PDFKitView: NSViewRepresentable {
             context.coordinator,
             selector: #selector(Coordinator.pageChanged(_:)),
             name: .PDFViewPageChanged,
-            object: view)
+            object: view
+        )
         register(view)
         return view
     }
@@ -128,11 +159,14 @@ struct PDFKitView: NSViewRepresentable {
             view.document = document
         }
         register(view)
-        if let document, currentPage >= 1, currentPage <= document.pageCount,
+        if let document, document.pageCount > 0,
            context.coordinator.lastReportedPage != currentPage {
-            if let page = document.page(at: currentPage - 1),
-               view.currentPage?.pageRef?.pageNumber != currentPage {
-                view.go(to: page)
+            let clamped = min(max(1, currentPage), document.pageCount)
+            if let page = document.page(at: clamped - 1) {
+                let visibleIndex = view.currentPage.map { document.index(for: $0) + 1 }
+                if visibleIndex != clamped {
+                    view.go(to: page)
+                }
             }
         }
     }
@@ -150,6 +184,14 @@ struct PDFKitView: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: PDFView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
+        if let proxy = coordinator.parent.proxy {
+            switch coordinator.parent.role {
+            case .primary:
+                if proxy.primary === nsView { proxy.primary = nil }
+            case .secondary:
+                if proxy.secondary === nsView { proxy.secondary = nil }
+            }
+        }
     }
 
     final class Coordinator: NSObject {
@@ -163,9 +205,9 @@ struct PDFKitView: NSViewRepresentable {
         @objc func pageChanged(_ notification: Notification) {
             guard let view = notification.object as? PDFView,
                   let page = view.currentPage,
-                  let number = view.document?.index(for: page) else { return }
-            lastReportedPage = number + 1
-            let target = number + 1
+                  let index = view.document?.index(for: page) else { return }
+            let target = index + 1
+            lastReportedPage = target
             DispatchQueue.main.async {
                 if self.parent.currentPage != target {
                     self.parent.currentPage = target

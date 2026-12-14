@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 @main
@@ -20,56 +21,52 @@ struct AairaPDFStudioApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Open PDF…") { state.presentOpenPanel() }
                     .keyboardShortcut("o", modifiers: .command)
+                Button("Merge PDFs…") { state.mergeWithFiles() }
+                    .disabled(state.documentURL == nil || state.isBusy)
                 Divider()
                 Button("Export corrected PDF…") { state.exportOutput() }
                     .keyboardShortcut("s", modifiers: .command)
-                    .disabled(state.executionResult == nil)
+                    .disabled(!state.canExport)
                 Button("Export validation report…") { state.exportReport() }
                     .disabled(state.executionResult == nil)
             }
 
             CommandMenu("Plan") {
-                Button("Generate Plan") {
-                    Task { await state.generatePlan() }
-                }
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(state.documentInfo == nil)
+                Button("Analyze Document") { state.startAnalyzeDocument() }
+                    .disabled(state.documentInfo == nil || state.isBusy)
 
-                Button("Apply Approved Changes") {
-                    Task { await state.applyPlan() }
-                }
-                .keyboardShortcut(.return, modifiers: [.command, .shift])
-                .disabled(state.documentInfo == nil)
+                Button("Generate Plan") { state.startGeneratePlan() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(state.documentInfo == nil || state.isBusy)
 
-                Button("Explain Plan") {
-                    Task { await state.explainPlan() }
-                }
-                .disabled(state.plan == nil)
+                Button("Apply Approved Changes") { state.requestApplyPlan() }
+                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                    .disabled(state.documentInfo == nil || state.isBusy)
+
+                Button("Explain Plan") { state.startExplainPlan() }
+                    .disabled(state.plan == nil || state.isExplaining)
 
                 Divider()
 
-                Button("Run OCR") {
-                    Task { await state.runOCR() }
-                }
-                .disabled(state.documentInfo == nil)
+                Button("Run OCR") { state.startOCR() }
+                    .disabled(state.documentInfo == nil || state.isBusy)
+
+                Button("Re-inspect Document") { state.startReinspect() }
+                    .disabled((state.documentURL == nil && state.lastFailedURL == nil) || state.isBusy)
 
                 Button("Cancel Current Work") { state.cancelCurrentWork() }
                     .keyboardShortcut(.escape, modifiers: [])
-                    .disabled(!(state.isPlanning || state.isExecuting || state.isRunningOCR))
+                    .disabled(!state.isBusy && !state.isExplaining)
 
                 Divider()
 
-                Button("Undo Last Change") {
-                    Task { await state.undoLastChange() }
-                }
-                .keyboardShortcut("z", modifiers: .command)
-                .disabled(!state.canUndo)
+                Button("Undo Last Change") { state.startUndo() }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(!state.canUndo)
 
-                Button("Redo") {
-                    Task { await state.redoLastChange() }
-                }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!state.canRedo)
+                Button("Redo") { state.startRedo() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(!state.canRedo)
             }
 
             CommandGroup(after: .sidebar) {
@@ -103,7 +100,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.windows.forEach { $0.orderOut(nil) }
         Task { @MainActor in
             let code = await HeadlessRunner.run()
-            NSApp.terminate(nil)
+            fflush(stdout)
+            fflush(stderr)
             exit(code)
         }
     }

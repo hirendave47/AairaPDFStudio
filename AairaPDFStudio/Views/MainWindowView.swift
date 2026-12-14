@@ -19,9 +19,13 @@ struct MainWindowView: View {
         .navigationTitle(state.documentURL?.lastPathComponent ?? "Aaira PDF Studio")
         .navigationSubtitle(subtitle)
         .toolbar { toolbarContent }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.pdf]) { result in
-            if case .success(let url) = result {
-                state.importDocument(url: url)
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result, let first = urls.first {
+                for url in urls {
+                    let std = url.standardizedFileURL
+                    if !state.openDocuments.contains(std) { state.openDocuments.append(std) }
+                }
+                state.importDocument(url: first)
             }
         }
         .sheet(isPresented: $showInfo) {
@@ -70,16 +74,26 @@ struct MainWindowView: View {
             } label: {
                 Label("Open", systemImage: "folder")
             }
-            .help("Open a PDF (⌘O)")
+            .help("Open PDFs (⌘O)")
             .keyboardShortcut("o", modifiers: .command)
+
+            Button {
+                state.mergeWithFiles()
+            } label: {
+                Label("Merge PDFs…", systemImage: "doc.on.doc")
+            }
+            .disabled(state.documentURL == nil || state.isBusy)
+            .help("Append other PDFs to the active document")
 
             Button {
                 state.exportOutput()
             } label: {
                 Label("Save As", systemImage: "square.and.arrow.down")
             }
-            .disabled(state.executionResult == nil)
-            .help("Save the corrected PDF (⌘S)")
+            .disabled(!state.canExport)
+            .help(state.validationReport?.failed == true
+                  ? "Export disabled because validation failed"
+                  : "Save the corrected PDF (⌘S)")
             .keyboardShortcut("s", modifiers: .command)
 
             Button {
@@ -93,7 +107,7 @@ struct MainWindowView: View {
 
         ToolbarItemGroup(placement: .automatic) {
             Button {
-                Task { await state.undoLastChange() }
+                state.startUndo()
             } label: {
                 Label("Undo", systemImage: "arrow.uturn.backward")
             }
@@ -102,7 +116,7 @@ struct MainWindowView: View {
             .keyboardShortcut("z", modifiers: .command)
 
             Button {
-                Task { await state.redoLastChange() }
+                state.startRedo()
             } label: {
                 Label("Redo", systemImage: "arrow.uturn.forward")
             }
@@ -121,7 +135,7 @@ struct MainWindowView: View {
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
-            if state.isPlanning || state.isExecuting || state.isRunningOCR {
+            if state.isBusy || state.isExplaining {
                 Button {
                     state.cancelCurrentWork()
                 } label: {

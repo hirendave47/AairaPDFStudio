@@ -21,12 +21,15 @@ struct ProcessingLogView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: 330)
+                .accessibilityLabel("Filter log level")
                 Button {
                     state.exportDiagnostics()
                 } label: {
                     Label("Export", systemImage: "square.and.arrow.up")
                 }
+                .accessibilityLabel("Export sanitised diagnostics")
                 Button("Clear") { state.clearLogs() }
+                    .accessibilityLabel("Clear processing logs")
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.defaultAction)
             }

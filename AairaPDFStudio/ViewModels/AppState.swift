@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import PDFKit
 import UniformTypeIdentifiers
@@ -20,6 +21,24 @@ enum ConnectionState: Equatable {
     }
 }
 
+enum ViewerMode: String, CaseIterable, Identifiable {
+    case original
+    case modified
+    case compare
+    case diff
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .original: return "Original"
+        case .modified: return "Modified"
+        case .compare: return "Compare"
+        case .diff: return "Diff"
+        }
+    }
+}
+
 struct RecentDocument: Codable, Identifiable, Hashable {
     var id: String { path }
     let path: String
@@ -30,6 +49,7 @@ struct RecentDocument: Codable, Identifiable, Hashable {
 @MainActor
 final class AppState: ObservableObject {
     // MARK: - Published state
+    @Published var openDocuments: [URL] = []
     @Published var documentURL: URL?
     @Published var document: PDFDocument?
     @Published var documentInfo: PDFDocumentInfo?
@@ -46,15 +66,21 @@ final class AppState: ObservableObject {
     @Published var executionResult: ExecutionResult?
     @Published var modifiedDocument: PDFDocument?
     @Published var validationReport: ValidationReport?
-    @Published var comparisonMode = false
+    @Published var viewerMode: ViewerMode = .original
     @Published var currentPage = 1
     @Published var recentDocuments: [RecentDocument] = []
     @Published var explainText = ""
     @Published var isExplaining = false
+    @Published var analysisText = ""
+    @Published var isAnalyzing = false
     @Published var lastExportURL: URL?
     @Published var planSource: String = ""
     @Published var showLogs = false
     @Published var showPlanDetails = false
+    @Published var memoryUsageMB: Double = 0
+
+    @Published var requiresApplyConfirmation = false
+    @Published var applyConfirmationMessage = ""
 
     @Published var isImporting = false
     @Published var isInspecting = false
@@ -62,12 +88,14 @@ final class AppState: ObservableObject {
     @Published var isPlanning = false
     @Published var isExecuting = false
     @Published var isExporting = false
+    @Published var isValidating = false
     @Published var progressMessage: String?
     @Published var ocrProgress: (done: Int, total: Int)?
 
     @Published var errorMessage: String?
     @Published var showError = false
     @Published var toastMessage: String?
+    @Published var lastFailedURL: URL?
 
     // History for undo / redo (deterministic re-execution from the original)
     @Published private(set) var appliedPlans: [ModificationPlan] = []
@@ -79,42 +107,147 @@ final class AppState: ObservableObject {
     private let ocrService = OCRService()
     private var workTask: Task<Void, Never>?
     private var job: WorkspaceJob?
+    private var cancellables: Set<AnyCancellable> = []
+    private var didAutoSelectVision = false
 
     var settings: AppSettings {
         get { settingsStore.settings }
-        set { settingsStore.settings = newValue }
+        set {
+            settingsStore.settings = newValue
+            syncRuntimeSettings()
+        }
     }
 
-    var canUndo: Bool { !appliedPlans.isEmpty }
-    var canRedo: Bool { !redoPlans.isEmpty }
+    var comparisonMode: Bool {
+        get { viewerMode == .compare }
+        set {
+            if newValue, modifiedDocument != nil {
+                viewerMode = .compare
+            } else {
+                viewerMode = modifiedDocument != nil ? .modified : .original
+            }
+        }
+    }
+
+    var isBusy: Bool {
+        isImporting || isInspecting || isRunningOCR || isPlanning || isExecuting || isAnalyzing || isValidating
+    }
+
+    var canUndo: Bool { !appliedPlans.isEmpty && !isBusy }
+    var canRedo: Bool { !redoPlans.isEmpty && !isBusy }
     var hasModifications: Bool { executionResult != nil }
+    var canExport: Bool { executionResult != nil && validationReport?.failed != true }
 
     var effectivePython: String {
-        PythonBridge.resolvePythonExecutable(preferred: settings.pythonExecutable)
+        PythonBridge.resolvePythonExecutable(
+            preferred: settings.pythonExecutable,
+            virtualEnv: settings.pythonVirtualEnv
+        )
     }
 
     var selectedModel: String { settings.ai.reasoningModel }
     var selectedVisionModel: String { settings.ai.visionModel }
-
     var currentJobDirectory: URL? { job?.directory }
     var currentOutputURL: URL? { executionResult?.outputURL }
 
     init(settingsStore: SettingsStore? = nil) {
         self.settingsStore = settingsStore ?? SettingsStore()
+        self.settingsStore.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        self.dependencies.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        AppLogger.storeDocumentText = self.settingsStore.settings.storeDocumentTextInLogs
         loadRecentDocuments()
+        refreshMemoryUsage()
         log(.info, "App", "Aaira PDF Studio ready · engine: \(effectivePython)")
+    }
+
+    func syncRuntimeSettings() {
+        let current = settingsStore.settings
+        AppLogger.storeDocumentText = current.storeDocumentTextInLogs
+        Task {
+            await WorkspaceManager.shared.configure(workingDirectory: current.workingDirectory)
+            await ProcessRunner.shared.setMaxConcurrent(current.maxConcurrentTasks)
+        }
+    }
+
+    func refreshMemoryUsage() {
+        memoryUsageMB = WorkspaceManager.currentMemoryMB()
+    }
+
+    // MARK: - Task wrappers (ensuring cancellation tracks UI-triggered work)
+
+    private func launchTrackedWork(_ work: @escaping @MainActor () async -> Void) {
+        workTask?.cancel()
+        workTask = Task { await work() }
+    }
+
+    func startGeneratePlan() { launchTrackedWork { await self.generatePlan() } }
+    func startApplyPlan() { launchTrackedWork { await self.applyPlan() } }
+    func startOCR(pages: [Int]? = nil, forceRefresh: Bool = false) {
+        launchTrackedWork { await self.runOCR(pages: pages, forceRefresh: forceRefresh) }
+    }
+    func startAnalyzeDocument() { launchTrackedWork { await self.analyzeDocument() } }
+    func startExplainPlan() { launchTrackedWork { await self.explainPlan() } }
+    func startReinspect() { launchTrackedWork { await self.retryInspection() } }
+    func startRetryValidation() { launchTrackedWork { await self.retryValidation() } }
+    func startUndo() { launchTrackedWork { await self.undoLastChange() } }
+    func startRedo() { launchTrackedWork { await self.redoLastChange() } }
+
+    func requestApplyPlan() {
+        guard let info = documentInfo, let active = activePlan else {
+            startApplyPlan()
+            return
+        }
+        let hasMutating = active.operations.contains { OperationCatalog.definition(for: $0.type)?.mutating == true }
+        var reasons: [String] = []
+        if hasMutating && info.signatures.signed {
+            reasons.append("This PDF is digitally signed. Applying edits will invalidate the signature and require fresh authorisation.")
+        }
+        let lowConfidence = active.operations
+            .flatMap { ModificationPlanValidator.targetPages($0, pageCount: info.pageCount) }
+            .filter { page in
+                guard let pageInfo = info.pages.first(where: { $0.number == page }),
+                      !pageInfo.hasText,
+                      let ocr = ocrResults[page] else { return false }
+                return ocr.isLowConfidence
+            }
+        let uniqueLow = Array(Set(lowConfidence)).sorted()
+        if hasMutating && !uniqueLow.isEmpty {
+            let list = uniqueLow.map(String.init).joined(separator: ", ")
+            reasons.append("Scanned page(s) \(list) have low OCR confidence. Double-check the targets before writing output.")
+        }
+        if reasons.isEmpty {
+            startApplyPlan()
+        } else {
+            applyConfirmationMessage = reasons.joined(separator: "\n\n")
+            requiresApplyConfirmation = true
+        }
+    }
+
+    func confirmApplyPlan() {
+        requiresApplyConfirmation = false
+        applyConfirmationMessage = ""
+        startApplyPlan()
     }
 
     // MARK: - Bootstrap
 
     func bootstrap() async {
-        await dependencies.refresh(pythonPreference: settings.pythonExecutable.isEmpty
-                                   ? nil : settings.pythonExecutable)
+        await WorkspaceManager.shared.configure(workingDirectory: settings.workingDirectory)
+        await ProcessRunner.shared.setMaxConcurrent(settings.maxConcurrentTasks)
+        await dependencies.refresh(
+            pythonPreference: settings.pythonExecutable.isEmpty ? nil : settings.pythonExecutable,
+            virtualEnvPreference: settings.pythonVirtualEnv.isEmpty ? nil : settings.pythonVirtualEnv
+        )
         await refreshModels()
         if settings.tempRetentionDays > 0 {
             let removed = (try? await WorkspaceManager.shared.cleanupOlderThan(days: settings.tempRetentionDays)) ?? 0
-            if removed > 0 { log(.debug, "Workspace", "Removed \(removed) expired job folder(s)") }
+            if removed > 0 { log(.debug, "Workspace", "Removed \(removed) expired job/cache file(s)") }
         }
+        refreshMemoryUsage()
     }
 
     func refreshModels() async {
@@ -126,12 +259,24 @@ final class AppState: ObservableObject {
             connectionState = .connected(models: report.modelCount, latency: report.latency)
             log(.success, "oMLX", "Connected to \(settings.ai.baseURLString) · \(report.modelCount) models")
 
-            if settings.ai.reasoningModel.isEmpty, let first = report.models.first(where: { !$0.isVisionCapable }) ?? report.models.first {
-                settingsStore.update { $0.ai.reasoningModel = first.id }
+            let ids = Set(report.models.map(\.id))
+            if settings.ai.reasoningModel.isEmpty || !ids.contains(settings.ai.reasoningModel) {
+                if let first = report.models.first(where: { !$0.isVisionCapable }) ?? report.models.first {
+                    settingsStore.update { $0.ai.reasoningModel = first.id }
+                }
             }
-            if settings.ai.visionModel.isEmpty, let vision = report.models.first(where: \.isVisionCapable) {
-                settingsStore.update { $0.ai.visionModel = vision.id }
+            if !didAutoSelectVision {
+                didAutoSelectVision = true
+                if settings.ai.visionModel.isEmpty {
+                    let reasoning = report.models.first { $0.id == settings.ai.reasoningModel }
+                    if let preferred = (reasoning?.isVisionCapable == true ? reasoning : nil)
+                        ?? report.models.first(where: \.isVisionCapable) {
+                        settingsStore.update { $0.ai.visionModel = preferred.id }
+                    }
+                }
             }
+        } catch is CancellationError {
+            connectionState = .unknown
         } catch {
             connectionState = .failed(error.localizedDescription)
             log(.warning, "oMLX", "Connection failed: \(error.localizedDescription)")
@@ -142,87 +287,130 @@ final class AppState: ObservableObject {
         settingsStore.update { mutate(&$0.ai) }
     }
 
-    // MARK: - Document import
+    func setVisionModel(_ id: String) {
+        didAutoSelectVision = true
+        settingsStore.update { $0.ai.visionModel = id }
+    }
+
+    // MARK: - Document import & multi-document switcher
 
     func importDocument(url: URL) {
+        let standardized = url.standardizedFileURL
         guard !isInspecting, !isRunningOCR else {
             log(.warning, "Import", "A document operation is already running")
             return
         }
-        workTask?.cancel()
-        workTask = Task { await self.openDocument(url: url) }
+        launchTrackedWork { await self.openDocument(url: standardized, bypassCache: false) }
+    }
+
+    func switchDocument(to url: URL) {
+        guard url.standardizedFileURL != documentURL?.standardizedFileURL else { return }
+        importDocument(url: url)
     }
 
     func presentOpenPanel() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.pdf]
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.title = "Open a PDF"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        importDocument(url: url)
+        panel.title = "Open PDFs"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        for url in panel.urls {
+            let std = url.standardizedFileURL
+            if !openDocuments.contains(std) { openDocuments.append(std) }
+        }
+        importDocument(url: panel.urls[0])
     }
 
-    func openDocument(url: URL) async {
+    func openDocument(url: URL, bypassCache: Bool = false) async {
+        let standardized = url.standardizedFileURL
         isImporting = true
-        progressMessage = "Importing \(url.lastPathComponent)"
-        defer { isImporting = false; progressMessage = nil }
+        lastFailedURL = nil
+        progressMessage = "Importing \(standardized.lastPathComponent)"
+        defer { isImporting = false; progressMessage = nil; refreshMemoryUsage() }
 
+        await WorkspaceManager.shared.configure(workingDirectory: settings.workingDirectory)
         resetDocumentState()
-        documentURL = url
-        log(.info, "Import", "Opening \(url.lastPathComponent)")
+        documentURL = standardized
+        if !openDocuments.contains(standardized) {
+            openDocuments.append(standardized)
+        }
+        log(.info, "Import", "Opening \(standardized.lastPathComponent)")
 
-        guard let pdf = PDFDocument(url: url) else {
+        guard let pdf = PDFDocument(url: standardized) else {
+            lastFailedURL = standardized
             present(error: EngineFailure(code: "unreadable_pdf",
                                          message: "This file could not be opened as a PDF.",
-                                         details: url.path))
+                                         details: standardized.lastPathComponent))
             documentURL = nil
             return
         }
         document = pdf
         isInspecting = true
-        let start = Date()
         do {
             let outcome = try await PDFInspectionService.shared.inspect(
-                url: url,
+                url: standardized,
                 pythonExecutable: effectivePython,
                 maxSizeMB: settings.maxPDFSizeMB,
-                maxPages: settings.maxPageCount)
+                maxPages: settings.maxPageCount,
+                bypassCache: bypassCache
+            )
             documentInfo = outcome.info
             inspectionWarnings = outcome.warnings
             isInspecting = false
+            let cacheSuffix = outcome.fromCache ? " (cached)" : ""
             log(.success, "Inspect",
-                "\(outcome.info.pageCount) pages · \(outcome.info.classificationLabel) · \(outcome.info.fileSizeLabel) · \(String(format: "%.0f ms", outcome.duration * 1000))")
+                "\(outcome.info.pageCount) pages · \(outcome.info.classificationLabel) · \(outcome.info.fileSizeLabel) · \(String(format: "%.0f ms", outcome.duration * 1000))\(cacheSuffix)")
             for warning in outcome.warnings { log(.warning, "Inspect", warning) }
-            addRecent(url: url, pageCount: outcome.info.pageCount)
+            if settings.recordHistory {
+                addRecent(url: standardized, pageCount: outcome.info.pageCount)
+            }
 
-            try? await ensureJob(for: url)
+            try? await ensureJob(for: standardized)
 
             if outcome.info.needsOCR {
-                log(.info, "OCR", "Document contains scanned pages; running Apple Vision OCR")
+                let engineLabel = settings.preferredOCREngine == "tesseract" ? "Tesseract" : "Apple Vision"
+                log(.info, "OCR", "Document contains scanned pages; running \(engineLabel) OCR")
                 await runOCR()
             }
+        } catch is CancellationError {
+            isInspecting = false
         } catch {
             isInspecting = false
+            lastFailedURL = standardized
             present(error: error)
             log(.error, "Inspect", error.localizedDescription)
             document = nil
             documentInfo = nil
             documentURL = nil
         }
-        _ = start
+    }
+
+    func retryInspection() async {
+        guard let target = documentURL ?? lastFailedURL else { return }
+        await openDocument(url: target, bypassCache: true)
     }
 
     private func ensureJob(for url: URL) async throws {
         if job == nil || job?.sourceURL != url {
+            await WorkspaceManager.shared.configure(workingDirectory: settings.workingDirectory)
             job = try await WorkspaceManager.shared.createJob(sourceURL: url)
             log(.debug, "Workspace", "Job workspace: \(job?.directory.lastPathComponent ?? "-")")
         }
     }
 
-    func closeDocument() {
-        workTask?.cancel()
-        resetDocumentState()
+    func closeDocument(_ url: URL? = nil) {
+        let target = (url ?? documentURL)?.standardizedFileURL
+        if let target {
+            openDocuments.removeAll { $0 == target }
+        }
+        if target == documentURL?.standardizedFileURL || url == nil {
+            workTask?.cancel()
+            resetDocumentState()
+            if let next = openDocuments.first {
+                importDocument(url: next)
+            }
+        }
     }
 
     private func resetDocumentState() {
@@ -236,8 +424,9 @@ final class AppState: ObservableObject {
         executionResult = nil
         modifiedDocument = nil
         validationReport = nil
-        comparisonMode = false
+        viewerMode = .original
         explainText = ""
+        analysisText = ""
         appliedPlans = []
         redoPlans = []
         currentPage = 1
@@ -247,57 +436,204 @@ final class AppState: ObservableObject {
 
     // MARK: - OCR
 
-    func runOCR(pages: [Int]? = nil) async {
+    func runOCR(pages: [Int]? = nil, forceRefresh: Bool = false) async {
         guard let document, let info = documentInfo, let url = documentURL else { return }
         guard !isRunningOCR else { return }
         isRunningOCR = true
-        defer { isRunningOCR = false; ocrProgress = nil; progressMessage = nil }
+        defer { isRunningOCR = false; ocrProgress = nil; progressMessage = nil; refreshMemoryUsage() }
 
         let targets = pages ?? info.pages.filter { $0.classification == "scanned" || $0.classification == "hybrid" }.map(\.number)
         guard !targets.isEmpty else {
             log(.info, "OCR", "No scanned pages to recognise")
             return
         }
+
+        let preferred = settings.preferredOCREngine.lowercased() == "tesseract" ? "tesseract" : "vision"
+        let tessLang = Self.tesseractLanguage(from: settings.ocrLanguages)
+        let visionLangKey = settings.ocrLanguages.joined(separator: "+")
+        let prep = settings.ocrPreprocess
+        let dpi = max(72, settings.ocrDPI)
+
         ocrProgress = (0, targets.count)
-        log(.info, "OCR", "Starting Apple Vision OCR on \(targets.count) page(s)")
+        log(.info, "OCR", "Starting \(preferred == "tesseract" ? "Tesseract" : "Apple Vision") OCR on \(targets.count) page(s) at \(dpi) DPI")
 
         for (index, pageNumber) in targets.enumerated() {
             if Task.isCancelled { break }
             guard let page = document.page(at: pageNumber - 1) else { continue }
             progressMessage = "OCR page \(pageNumber) of \(targets.count)"
+
+            let langKey = preferred == "tesseract" ? tessLang : visionLangKey
+            if !forceRefresh,
+               let cached = await WorkspaceManager.shared.cachedOCR(
+                sha256: info.sha256,
+                page: pageNumber,
+                engine: preferred,
+                dpi: dpi,
+                languageKey: langKey,
+                preprocessKey: prep.cacheKey
+               ) {
+                ocrResults[pageNumber] = cached
+                log(.debug, "OCR", "Page \(pageNumber) loaded from cache (\(cached.engineDisplayName), conf \(String(format: "%.2f", cached.averageConfidence)))")
+                ocrProgress = (index + 1, targets.count)
+                continue
+            }
+
             do {
-                var result = try await ocrService.recognize(page: page, pageNumber: pageNumber,
-                                                            languages: settings.ocrLanguages,
-                                                            dpi: CGFloat(settings.ocrDPI))
-                if result.isLowConfidence, settings.preferredOCREngine == "vision" {
-                    log(.warning, "OCR", "Page \(pageNumber) confidence \(String(format: "%.2f", result.averageConfidence)); trying Tesseract")
-                    if let fallback = try? await ocrService.recognizeWithTesseract(
-                        pdfPath: url.path, pageNumber: pageNumber,
-                        pythonExecutable: effectivePython,
-                        language: Self.tesseractLanguage(from: settings.ocrLanguages)) {
-                        if fallback.averageConfidence >= result.averageConfidence {
-                            result = fallback
-                        }
-                    }
+                let result: OCRPageResult
+                if preferred == "tesseract" {
+                    result = try await runTesseractFirst(
+                        page: page, pageNumber: pageNumber, url: url,
+                        tessLang: tessLang, dpi: dpi, prep: prep
+                    )
+                } else {
+                    result = try await runVisionFirst(
+                        page: page, pageNumber: pageNumber, url: url,
+                        tessLang: tessLang, dpi: dpi, prep: prep
+                    )
                 }
                 ocrResults[pageNumber] = result
+                await WorkspaceManager.shared.saveOCR(
+                    result,
+                    sha256: info.sha256,
+                    engine: preferred,
+                    dpi: dpi,
+                    languageKey: langKey,
+                    preprocessKey: prep.cacheKey
+                )
                 log(.success, "OCR",
-                    "Page \(pageNumber): \(result.lines.count) lines · confidence \(String(format: "%.2f", result.averageConfidence)) · \(result.engine)")
-                ocrProgress = (index + 1, targets.count)
+                    "Page \(pageNumber): \(result.lines.count) lines · confidence \(String(format: "%.2f", result.averageConfidence)) · \(result.engineDisplayName)")
+            } catch is CancellationError {
+                break
             } catch {
                 log(.error, "OCR", "Page \(pageNumber) failed: \(error.localizedDescription)")
-                ocrProgress = (index + 1, targets.count)
             }
+            ocrProgress = (index + 1, targets.count)
         }
     }
 
-    private static func tesseractLanguage(from languages: [String]) -> String {
-        guard let first = languages.first else { return "eng" }
-        let code = first.split(separator: "-").first.map(String.init) ?? "eng"
-        return code.isEmpty ? "eng" : code
+    private func runVisionFirst(page: PDFPage,
+                                pageNumber: Int,
+                                url: URL,
+                                tessLang: String,
+                                dpi: Int,
+                                prep: OCRPreprocessOptions) async throws -> OCRPageResult {
+        do {
+            let primary = try await ocrService.recognize(
+                page: page,
+                pageNumber: pageNumber,
+                languages: settings.ocrLanguages,
+                dpi: CGFloat(dpi),
+                preprocessOptions: prep,
+                maxMegapixels: settings.maxImageMegapixels
+            )
+            if primary.isLowConfidence {
+                log(.warning, "OCR", "Page \(pageNumber) Vision confidence \(String(format: "%.2f", primary.averageConfidence)); trying Tesseract fallback")
+                if let fallback = try? await ocrService.recognizeWithTesseract(
+                    pdfPath: url.path,
+                    pageNumber: pageNumber,
+                    pythonExecutable: effectivePython,
+                    language: tessLang,
+                    dpi: dpi,
+                    preprocessOptions: prep
+                ), fallback.averageConfidence >= primary.averageConfidence {
+                    return fallback
+                }
+            }
+            return primary
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            log(.warning, "OCR", "Page \(pageNumber) Vision failed; trying Tesseract fallback")
+            return try await ocrService.recognizeWithTesseract(
+                pdfPath: url.path,
+                pageNumber: pageNumber,
+                pythonExecutable: effectivePython,
+                language: tessLang,
+                dpi: dpi,
+                preprocessOptions: prep
+            )
+        }
     }
 
-    // MARK: - Planning
+    private func runTesseractFirst(page: PDFPage,
+                                   pageNumber: Int,
+                                   url: URL,
+                                   tessLang: String,
+                                   dpi: Int,
+                                   prep: OCRPreprocessOptions) async throws -> OCRPageResult {
+        do {
+            let primary = try await ocrService.recognizeWithTesseract(
+                pdfPath: url.path,
+                pageNumber: pageNumber,
+                pythonExecutable: effectivePython,
+                language: tessLang,
+                dpi: dpi,
+                preprocessOptions: prep
+            )
+            if primary.isLowConfidence {
+                log(.warning, "OCR", "Page \(pageNumber) Tesseract confidence \(String(format: "%.2f", primary.averageConfidence)); trying Apple Vision fallback")
+                if let fallback = try? await ocrService.recognize(
+                    page: page,
+                    pageNumber: pageNumber,
+                    languages: settings.ocrLanguages,
+                    dpi: CGFloat(dpi),
+                    preprocessOptions: prep,
+                    maxMegapixels: settings.maxImageMegapixels
+                ), fallback.averageConfidence >= primary.averageConfidence {
+                    return fallback
+                }
+            }
+            return primary
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            log(.warning, "OCR", "Page \(pageNumber) Tesseract failed; trying Apple Vision fallback")
+            return try await ocrService.recognize(
+                page: page,
+                pageNumber: pageNumber,
+                languages: settings.ocrLanguages,
+                dpi: CGFloat(dpi),
+                preprocessOptions: prep,
+                maxMegapixels: settings.maxImageMegapixels
+            )
+        }
+    }
+
+    /// Maps BCP-47 language tags (e.g. `en-US`, `hi-IN`, `gu-IN`) to Tesseract
+    /// 3-letter ISO 639-2/T language codes joined with `+`.
+    nonisolated static func tesseractLanguage(from languages: [String]) -> String {
+        let map: [String: String] = [
+            "en": "eng", "hi": "hin", "gu": "guj", "mr": "mar",
+            "ta": "tam", "te": "tel", "bn": "ben", "pa": "pan",
+            "kn": "kan", "ml": "mal", "ur": "urd", "fr": "fra",
+            "de": "deu", "es": "spa", "it": "ita", "pt": "por",
+            "nl": "nld", "ru": "rus", "ja": "jpn", "ko": "kor",
+            "ar": "ara"
+        ]
+        var codes: [String] = []
+        for raw in languages {
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            let parts = cleaned.replacingOccurrences(of: "_", with: "-").split(separator: "-")
+            guard let first = parts.first?.lowercased() else { continue }
+            let mapped: String
+            if first == "zh" {
+                let upper = cleaned.uppercased()
+                mapped = (upper.contains("HANT") || upper.contains("-TW") || upper.contains("-HK"))
+                    ? "chi_tra" : "chi_sim"
+            } else if let found = map[first] {
+                mapped = found
+            } else if first.count == 3 {
+                mapped = first
+            } else {
+                continue
+            }
+            if !codes.contains(mapped) { codes.append(mapped) }
+        }
+        return codes.isEmpty ? "eng" : codes.joined(separator: "+")
+    }
+
+    // MARK: - Planning & analysis
 
     func generatePlan() async {
         guard let info = documentInfo, let url = documentURL else {
@@ -307,21 +643,26 @@ final class AppState: ObservableObject {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             present(error: EngineFailure(code: "no_instruction",
-                                         message: "Describe the change you want, for example: remove the text “UNSIGNED CORRECTED DRAFT”.",
+                                         message: "Describe the change you want, for example: remove the text “DRAFT”.",
                                          details: nil))
             return
         }
         guard !isPlanning else { return }
-        guard connectionState.isConnected || aiModels.isEmpty else {
+
+        if case .unknown = connectionState {
+            await refreshModels()
+        }
+        if !connectionState.isConnected {
             present(error: EngineFailure(code: "offline",
-                                         message: "The local oMLX server is not reachable. Check Settings → AI.",
+                                         message: "The local oMLX server is not reachable. Check Settings → AI and verify the server is running.",
                                          details: nil))
             return
         }
 
         isPlanning = true
-        progressMessage = "Asking \(settings.ai.reasoningModel) for a modification plan"
-        defer { isPlanning = false; progressMessage = nil }
+        let modelLabel = settings.ai.reasoningModel.isEmpty ? "oMLX" : settings.ai.reasoningModel
+        progressMessage = "Asking \(modelLabel) for a modification plan"
+        defer { isPlanning = false; progressMessage = nil; refreshMemoryUsage() }
 
         if info.needsOCR, ocrResults.isEmpty {
             await runOCR()
@@ -335,36 +676,102 @@ final class AppState: ObservableObject {
                 instruction: trimmed,
                 document: info,
                 ocr: ocrResults,
-                ocrAvailable: true)
+                ocrAvailable: true,
+                sourceURL: url,
+                maxImageMegapixels: settings.maxImageMegapixels
+            )
 
-            var repaired = outcome.plan
-            if let job {
-                try? await WorkspaceManager.shared.writePlan(repaired, to: job)
+            let proposed = outcome.plan
+            // Double-validate against Python's strict schema validator as well.
+            let engineIssues = await PDFValidationService.shared.validatePlan(
+                proposed,
+                pageCount: info.pageCount,
+                allowUserPaths: false,
+                pythonExecutable: effectivePython
+            )
+            var mergedIssues = outcome.issues
+            let existingMessages = Set(mergedIssues.map(\.message))
+            for issue in engineIssues where !existingMessages.contains(issue.message) {
+                mergedIssues.append(issue)
             }
-            plan = repaired
-            planIssues = outcome.issues
-            enabledOperationIDs = Set(repaired.operations.map(\.id))
+
+            if let job {
+                try? await WorkspaceManager.shared.writePlan(proposed, to: job)
+            }
+            plan = proposed
+            planIssues = mergedIssues
+            enabledOperationIDs = Set(proposed.operations.map(\.id))
             planSource = outcome.rawResponse
             redoPlans = []
-            aiTurns.insert(AITurn(date: Date(), instruction: trimmed,
-                                  responseSummary: repaired.summary,
-                                  rawResponse: outcome.rawResponse,
-                                  model: outcome.model, duration: outcome.duration,
-                                  usage: outcome.usage), at: 0)
 
+            if settings.recordHistory {
+                aiTurns.insert(AITurn(
+                    date: Date(),
+                    instruction: trimmed,
+                    responseSummary: proposed.summary,
+                    rawResponse: outcome.rawResponse,
+                    model: outcome.model,
+                    duration: outcome.duration,
+                    usage: outcome.usage
+                ), at: 0)
+            }
+
+            let suffix = [
+                outcome.attempts > 1 ? "retried once" : nil,
+                outcome.usedVisionModel ? "vision-assisted" : nil
+            ].compactMap { $0 }.joined(separator: ", ")
             log(.success, "Plan",
-                "\(repaired.operations.count) operation(s) proposed in \(String(format: "%.1f s", outcome.duration))\(outcome.attempts > 1 ? " (retried once)" : "")")
-            for warning in repaired.warnings { log(.warning, "Plan", warning) }
-            for issue in outcome.issues where issue.severity != .info {
+                "\(proposed.operations.count) operation(s) proposed in \(String(format: "%.1f s", outcome.duration))\(suffix.isEmpty ? "" : " (\(suffix))")")
+            for warning in proposed.warnings { log(.warning, "Plan", warning) }
+            for issue in mergedIssues where issue.severity != .info {
                 log(issue.severity == .error ? .error : .warning, "Validate", issue.message)
             }
-            if let job {
-                try? await WorkspaceManager.shared.writePlan(repaired, to: job)
-            }
-            _ = job
+        } catch is CancellationError {
+            // Cancelled intentionally by user.
         } catch {
             log(.error, "Plan", error.localizedDescription)
             present(error: error)
+        }
+    }
+
+    func analyzeDocument() async {
+        guard let info = documentInfo else {
+            present(error: EngineFailure(code: "no_document", message: "Import a PDF first.", details: nil))
+            return
+        }
+        guard !isAnalyzing else { return }
+        if case .unknown = connectionState { await refreshModels() }
+        guard connectionState.isConnected else {
+            present(error: EngineFailure(code: "offline",
+                                         message: "The local oMLX server is not reachable. Check Settings → AI.",
+                                         details: nil))
+            return
+        }
+
+        isAnalyzing = true
+        analysisText = ""
+        progressMessage = "Analyzing \(URL(fileURLWithPath: info.path).lastPathComponent)"
+        defer { isAnalyzing = false; progressMessage = nil }
+
+        if info.needsOCR, ocrResults.isEmpty {
+            await runOCR()
+        }
+
+        do {
+            let planner = AIPlanner(client: OMLXClient(config: settings.ai, localOnly: settings.localOnlyNetworking))
+            let result = try await planner.analyzeDocument(
+                document: info,
+                ocr: ocrResults,
+                streaming: settings.ai.streamingEnabled
+            ) { [weak self] delta in
+                Task { @MainActor in self?.analysisText += delta }
+            }
+            log(.success, "Analyze", "Document summary generated in \(String(format: "%.1f s", result.duration))")
+        } catch is CancellationError {
+            // Cancelled intentionally.
+        } catch {
+            log(.warning, "Analyze", error.localizedDescription)
+            analysisText = "Analysis unavailable: \(error.localizedDescription)"
         }
     }
 
@@ -380,43 +787,76 @@ final class AppState: ObservableObject {
         guard let plan else { return nil }
         let operations = plan.operations.filter { enabledOperationIDs.contains($0.id) }
         guard !operations.isEmpty else { return nil }
-        return ModificationPlan(summary: plan.summary, operations: operations,
-                                documentType: plan.documentType, warnings: plan.warnings,
-                                requiresReview: plan.requiresReview)
+        return ModificationPlan(
+            summary: plan.summary,
+            operations: operations,
+            documentType: plan.documentType,
+            warnings: plan.warnings,
+            validationRequired: plan.validationRequired,
+            requiresReview: plan.requiresReview
+        )
     }
 
-    // MARK: - Execution
+    /// Concatenates cumulative plans from the unmodified source document while
+    /// assigning unique, deterministic operation identifiers across steps.
+    nonisolated static func combinePlans(_ plans: [ModificationPlan], summary: String) -> ModificationPlan {
+        var operations: [PlanOperation] = []
+        for (stepIndex, plan) in plans.enumerated() {
+            for (opIndex, rawOp) in plan.operations.enumerated() {
+                var op = rawOp
+                let baseID = rawOp.id.isEmpty ? "op-\(opIndex + 1)" : rawOp.id
+                op.id = plans.count > 1 ? "step-\(stepIndex + 1)-\(baseID)" : baseID
+                operations.append(op)
+            }
+        }
+        return ModificationPlan(
+            summary: summary,
+            operations: operations,
+            warnings: plans.flatMap(\.warnings)
+        )
+    }
+
+    // MARK: - Execution & native merge
 
     func applyPlan() async {
         guard let url = documentURL, let info = documentInfo else { return }
         guard !isExecuting else { return }
 
-        let combined: ModificationPlan
-        if let active = activePlan {
-            combined = active
-        } else if !appliedPlans.isEmpty {
-            combined = ModificationPlan(summary: "Reapply previous changes",
-                                        operations: appliedPlans.flatMap(\.operations))
-        } else {
+        guard let active = activePlan else {
+            if !appliedPlans.isEmpty {
+                await reapplyHistory()
+                return
+            }
             present(error: EngineFailure(code: "no_plan",
                                          message: "Generate a plan or select at least one operation first.",
                                          details: nil))
             return
         }
 
-        let blocking = ModificationPlanValidator.validate(combined, document: info, ocrAvailable: true)
-            .filter { $0.severity == .error }
+        let nextStack = appliedPlans + [active]
+        let combined = Self.combinePlans(nextStack, summary: active.summary)
+        let allowUserPaths = combined.operations.contains { $0.type == "merge_documents" }
+        let validatedIssues = ModificationPlanValidator.validate(
+            combined,
+            document: info,
+            ocrAvailable: true,
+            ocr: ocrResults,
+            allowUserPaths: allowUserPaths
+        )
+        let blocking = validatedIssues.filter { $0.severity == .error }
         guard blocking.isEmpty else {
-            planIssues = ModificationPlanValidator.validate(combined, document: info, ocrAvailable: true)
-            present(error: EngineFailure(code: "invalid_plan",
-                                         message: "The plan has \(blocking.count) blocking issue(s). Fix them before applying.",
-                                         details: blocking.map(\.message).joined(separator: "\n")))
+            planIssues = validatedIssues
+            present(error: EngineFailure(
+                code: "invalid_plan",
+                message: "The plan has \(blocking.count) blocking issue(s). Fix them before applying.",
+                details: blocking.map(\.message).joined(separator: "\n")
+            ))
             return
         }
 
         isExecuting = true
         progressMessage = "Applying approved operations"
-        defer { isExecuting = false; progressMessage = nil }
+        defer { isExecuting = false; progressMessage = nil; refreshMemoryUsage() }
 
         do {
             try await ensureJob(for: url)
@@ -427,14 +867,21 @@ final class AppState: ObservableObject {
                 job: job,
                 pythonExecutable: effectivePython,
                 ocrLanguage: Self.tesseractLanguage(from: settings.ocrLanguages),
-                imageQuality: settings.outputQuality)
+                ocrPreprocess: settings.ocrPreprocess,
+                imageQuality: settings.outputQuality,
+                compressionLevel: settings.compressionLevel,
+                maxPDFSizeMB: settings.maxPDFSizeMB,
+                maxPageCount: settings.maxPageCount,
+                allowUserPaths: allowUserPaths,
+                compareDPI: settings.renderDPI
+            )
 
             executionResult = result
             modifiedDocument = PDFDocument(url: result.outputURL)
             validationReport = result.verification
-            comparisonMode = true
+            viewerMode = .compare
             lastExportURL = result.outputURL
-            appliedPlans.append(combined)
+            appliedPlans = nextStack
             redoPlans = []
 
             for operation in result.operations {
@@ -442,8 +889,9 @@ final class AppState: ObservableObject {
                 log(level, "Execute", "\(operation.type ?? "operation"): \(operation.message ?? operation.status ?? "")")
             }
             if let verification = result.verification {
-                log(verification.status == "passed" ? .success : .warning, "Validate",
-                    "Output validation \(verification.status) · \(verification.checks.count) checks")
+                let level: LogLevel = verification.failed ? .error : (verification.warnings.isEmpty ? .success : .warning)
+                log(level, "Validate",
+                    "Output validation \(verification.status) · \(verification.passes.count) passed, \(verification.warnings.count) warning(s), \(verification.failures.count) failed")
                 for check in verification.failures {
                     log(.error, "Validate", "\(check.name): \(check.detail)")
                 }
@@ -453,8 +901,95 @@ final class AppState: ObservableObject {
             if let comparison = result.comparison {
                 log(.info, "Compare", comparison.summaryText)
             }
+        } catch is CancellationError {
+            // Cancelled intentionally.
         } catch {
             log(.error, "Execute", error.localizedDescription)
+            present(error: error)
+        }
+    }
+
+    func mergeWithFiles() {
+        guard let sourceURL = documentURL else {
+            present(error: EngineFailure(code: "no_document", message: "Open a base PDF first before merging.", details: nil))
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Select PDFs to append to \(sourceURL.lastPathComponent)"
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+
+        var mergeOp = PlanOperation(id: "merge-ui-1", type: "merge_documents")
+        mergeOp.files = panel.urls.map(\.standardizedFileURL.path)
+        let mergePlan = ModificationPlan(
+            summary: "Append \(panel.urls.count) PDF file(s)",
+            operations: [mergeOp]
+        )
+
+        launchTrackedWork {
+            self.isExecuting = true
+            self.progressMessage = "Merging \(panel.urls.count) PDF file(s)"
+            defer { self.isExecuting = false; self.progressMessage = nil; self.refreshMemoryUsage() }
+            do {
+                try await self.ensureJob(for: sourceURL)
+                guard let job = self.job else { return }
+                let result = try await PlanExecutionService.shared.execute(
+                    plan: mergePlan,
+                    sourceURL: sourceURL,
+                    job: job,
+                    pythonExecutable: self.effectivePython,
+                    ocrLanguage: Self.tesseractLanguage(from: self.settings.ocrLanguages),
+                    ocrPreprocess: self.settings.ocrPreprocess,
+                    imageQuality: self.settings.outputQuality,
+                    compressionLevel: self.settings.compressionLevel,
+                    maxPDFSizeMB: self.settings.maxPDFSizeMB,
+                    maxPageCount: self.settings.maxPageCount,
+                    allowUserPaths: true,
+                    compareDPI: self.settings.renderDPI
+                )
+                self.executionResult = result
+                self.validationReport = result.verification
+                if let merged = result.sideOutputs.first(where: { $0.lastPathComponent.lowercased().contains("merge") }) {
+                    self.modifiedDocument = PDFDocument(url: merged)
+                    self.viewerMode = .modified
+                    self.toastMessage = "Merged PDF ready (\(merged.lastPathComponent))"
+                }
+                self.log(.success, "Merge", "Appended \(panel.urls.count) PDF file(s) into workspace side output")
+            } catch is CancellationError {
+                // Cancelled intentionally.
+            } catch {
+                self.log(.error, "Merge", error.localizedDescription)
+                self.present(error: error)
+            }
+        }
+    }
+
+    func retryValidation() async {
+        guard let outputURL = executionResult?.outputURL, !isValidating else { return }
+        isValidating = true
+        progressMessage = "Re-validating output PDF"
+        defer { isValidating = false; progressMessage = nil }
+        do {
+            var expected: [String: JSONValue] = [
+                "ocr_language": .string(Self.tesseractLanguage(from: settings.ocrLanguages))
+            ]
+            if let sha = documentInfo?.sha256 {
+                expected["original_sha256"] = .string(sha)
+            }
+            let report = try await PDFValidationService.shared.validate(
+                url: outputURL,
+                expected: expected,
+                pythonExecutable: effectivePython
+            )
+            validationReport = report
+            log(report.failed ? .error : .success, "Validate",
+                "Re-validation \(report.status) · \(report.checks.count) checks")
+        } catch is CancellationError {
+            // Cancelled intentionally.
+        } catch {
+            log(.error, "Validate", error.localizedDescription)
             present(error: error)
         }
     }
@@ -462,46 +997,73 @@ final class AppState: ObservableObject {
     func undoLastChange() async {
         guard let last = appliedPlans.popLast() else { return }
         redoPlans.append(last)
-        await reapplyHistory()
+        let ok = await reapplyHistory()
+        if !ok {
+            appliedPlans.append(redoPlans.removeLast())
+        }
     }
 
     func redoLastChange() async {
-        guard let plan = redoPlans.popLast() else { return }
-        appliedPlans.append(plan)
-        await reapplyHistory()
+        guard let next = redoPlans.popLast() else { return }
+        appliedPlans.append(next)
+        let ok = await reapplyHistory()
+        if !ok {
+            redoPlans.append(appliedPlans.removeLast())
+        }
     }
 
-    private func reapplyHistory() async {
-        guard let url = documentURL, let info = documentInfo else { return }
+    @discardableResult
+    private func reapplyHistory() async -> Bool {
+        guard let url = documentURL, let info = documentInfo else { return false }
         if appliedPlans.isEmpty {
             modifiedDocument = nil
             executionResult = nil
             validationReport = nil
-            comparisonMode = false
+            viewerMode = .original
             log(.info, "History", "Reverted to the original document preview")
-            return
+            return true
         }
-        let combined = ModificationPlan(summary: "Reapplied history",
-                                        operations: appliedPlans.flatMap(\.operations))
-        let blocking = ModificationPlanValidator.validate(combined, document: info, ocrAvailable: true)
-            .filter { $0.severity == .error }
-        guard blocking.isEmpty else { return }
+        let combined = Self.combinePlans(appliedPlans, summary: "Reapplied history")
+        let allowUserPaths = combined.operations.contains { $0.type == "merge_documents" }
+        let blocking = ModificationPlanValidator.validate(
+            combined,
+            document: info,
+            ocrAvailable: true,
+            ocr: ocrResults,
+            allowUserPaths: allowUserPaths
+        ).filter { $0.severity == .error }
+        guard blocking.isEmpty else { return false }
+
         isExecuting = true
-        defer { isExecuting = false }
+        progressMessage = "Replaying \(appliedPlans.count) change step(s)"
+        defer { isExecuting = false; progressMessage = nil; refreshMemoryUsage() }
         do {
             try await ensureJob(for: url)
-            guard let job else { return }
+            guard let job else { return false }
             let result = try await PlanExecutionService.shared.execute(
-                plan: combined, sourceURL: url, job: job,
+                plan: combined,
+                sourceURL: url,
+                job: job,
                 pythonExecutable: effectivePython,
                 ocrLanguage: Self.tesseractLanguage(from: settings.ocrLanguages),
-                imageQuality: settings.outputQuality)
+                ocrPreprocess: settings.ocrPreprocess,
+                imageQuality: settings.outputQuality,
+                compressionLevel: settings.compressionLevel,
+                maxPDFSizeMB: settings.maxPDFSizeMB,
+                maxPageCount: settings.maxPageCount,
+                allowUserPaths: allowUserPaths,
+                compareDPI: settings.renderDPI
+            )
             executionResult = result
             modifiedDocument = PDFDocument(url: result.outputURL)
             validationReport = result.verification
-            comparisonMode = true
+            viewerMode = .compare
+            return true
+        } catch is CancellationError {
+            return false
         } catch {
             present(error: error)
+            return false
         }
     }
 
@@ -518,9 +1080,15 @@ final class AppState: ObservableObject {
         defer { isExplaining = false }
         do {
             let planner = AIPlanner(client: OMLXClient(config: settings.ai, localOnly: settings.localOnlyNetworking))
-            _ = try await planner.explain(plan: plan, instruction: instruction) { [weak self] delta in
+            _ = try await planner.explain(
+                plan: plan,
+                instruction: instruction,
+                streaming: settings.ai.streamingEnabled
+            ) { [weak self] delta in
                 Task { @MainActor in self?.explainText += delta }
             }
+        } catch is CancellationError {
+            // Cancelled intentionally.
         } catch {
             log(.warning, "Explain", error.localizedDescription)
             explainText = "Explanation unavailable: \(error.localizedDescription)"
@@ -535,23 +1103,63 @@ final class AppState: ObservableObject {
                                          message: "Apply a plan before exporting.", details: nil))
             return
         }
+        if validationReport?.failed == true {
+            present(error: EngineFailure(
+                code: "validation_failed",
+                message: "Export is blocked because post-edit verification failed. Inspect the validation checks, adjust the plan, and re-apply before exporting.",
+                details: validationReport?.failures.map { "\($0.name): \($0.detail)" }.joined(separator: "\n")
+            ))
+            return
+        }
         let panel = NSSavePanel()
         panel.title = "Export corrected PDF"
         panel.nameFieldStringValue = suggestedOutputName()
         panel.allowedContentTypes = [.pdf]
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let destination = panel.url {
+            if destination.standardizedFileURL == documentURL?.standardizedFileURL {
+                present(error: EngineFailure(
+                    code: "overwrite_original_blocked",
+                    message: "Refusing to overwrite the original PDF. Choose a new filename or folder.",
+                    details: nil
+                ))
+                return
+            }
             do {
                 if FileManager.default.fileExists(atPath: destination.path) {
                     try FileManager.default.removeItem(at: destination)
                 }
                 try FileManager.default.copyItem(at: output, to: destination)
                 lastExportURL = destination
-                log(.success, "Export", "Saved to \(destination.path)")
+                log(.success, "Export", "Saved to \(destination.lastPathComponent)")
                 toastMessage = "Saved \(destination.lastPathComponent)"
             } catch {
                 present(error: error)
             }
+        }
+    }
+
+    func revealSideOutput(_ url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func exportSideOutput(_ url: URL) {
+        let panel = NSSavePanel()
+        panel.title = "Save \(url.lastPathComponent)"
+        panel.nameFieldStringValue = url.lastPathComponent
+        panel.canCreateDirectories = true
+        if let type = UTType(filenameExtension: url.pathExtension) {
+            panel.allowedContentTypes = [type]
+        }
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.copyItem(at: url, to: destination)
+            toastMessage = "Saved \(destination.lastPathComponent)"
+        } catch {
+            present(error: error)
         }
     }
 
@@ -568,19 +1176,23 @@ final class AppState: ObservableObject {
             "output": executionResult.outputURL.path,
             "output_sha256": executionResult.outputSHA256,
             "page_count": executionResult.pageCount,
-            "operations": executionResult.operations.compactMap { operation in
+            "operations": executionResult.operations.map { operation in
                 ["id": operation.id ?? "", "type": operation.type ?? "",
                  "status": operation.status ?? "", "message": operation.message ?? ""]
             },
+            "validation_status": executionResult.verification?.status ?? "unknown",
             "validation": (executionResult.verification?.checks ?? []).map { check in
                 ["name": check.name, "status": check.status, "detail": check.detail]
             },
             "warnings": executionResult.warnings,
+            "side_outputs": executionResult.sideOutputs.map(\.lastPathComponent),
             "duration_seconds": executionResult.duration,
             "generated_at": ISO8601DateFormatter().string(from: Date())
         ]
         if let comparison = executionResult.comparison {
             report["changed_pages"] = comparison.changedPages
+            report["unchanged_pages"] = comparison.unchangedPages
+            report["ssim_available"] = comparison.ssimAvailable ?? false
         }
         do {
             let data = try JSONSerialization.data(withJSONObject: report,
@@ -601,26 +1213,45 @@ final class AppState: ObservableObject {
 
     func cancelCurrentWork() {
         workTask?.cancel()
+        workTask = nil
         Task { await ProcessRunner.shared.cancelAll() }
+        isImporting = false
+        isInspecting = false
         isPlanning = false
         isExecuting = false
         isRunningOCR = false
+        isAnalyzing = false
+        isExplaining = false
+        isValidating = false
         progressMessage = nil
         log(.warning, "App", "Cancelled the active operation")
     }
 
     func present(error: Error) {
+        if error is CancellationError { return }
         errorMessage = error.localizedDescription
         showError = true
     }
 
-    // MARK: - Logging
+    // MARK: - Logging & privacy
 
-    func log(_ level: LogLevel, _ category: String, _ message: String, duration: Double? = nil) {
-        let entry = ProcessingLogEntry(date: Date(), level: level, category: category,
-                                       message: message, duration: duration)
+    func log(_ level: LogLevel,
+             _ category: String,
+             _ message: String,
+             duration: Double? = nil,
+             containsDocumentText: Bool = false) {
+        let allowText = settings.storeDocumentTextInLogs || !containsDocumentText
+        let safeMessage = AppLogger.sanitize(message, allowDocumentText: allowText)
+        let entry = ProcessingLogEntry(
+            date: Date(),
+            level: level,
+            category: category,
+            message: safeMessage,
+            duration: duration
+        )
         logs.append(entry)
         if logs.count > 800 { logs.removeFirst(logs.count - 800) }
+        AppLogger.log(level, category: category, message: message, containsDocumentText: containsDocumentText)
     }
 
     func exportDiagnostics() {
@@ -628,20 +1259,38 @@ final class AppState: ObservableObject {
         panel.title = "Export sanitised diagnostics"
         panel.nameFieldStringValue = "aaira-diagnostics.txt"
         guard panel.runModal() == .OK, let destination = panel.url else { return }
-        var lines = ["Aaira PDF Studio diagnostics",
-                     "Generated: \(Date())",
-                     "Python: \(effectivePython)",
-                     "Engine: \(PythonBridge.resolveEngineScript()?.path ?? "missing")",
-                     "oMLX: \(settings.ai.baseURLString) · \(connectionState.label)",
-                     ""]
+        let allowText = settings.storeDocumentTextInLogs
+        var lines = [
+            "Aaira PDF Studio diagnostics",
+            "Generated: \(ISO8601DateFormatter().string(from: Date()))",
+            "Python: \(AppLogger.sanitize(effectivePython, allowDocumentText: allowText))",
+            "Engine: \(AppLogger.sanitize(PythonBridge.resolveEngineScript()?.path ?? "missing", allowDocumentText: allowText))",
+            "oMLX: \(settings.ai.baseURLString) · \(connectionState.label)",
+            String(format: "Memory: %.1f MB", WorkspaceManager.currentMemoryMB()),
+            ""
+        ]
         for entry in logs {
-            lines.append("[\(entry.formattedTime)] [\(entry.level.rawValue)] [\(entry.category)] \(entry.message)")
+            let clean = AppLogger.sanitize(entry.message, allowDocumentText: allowText)
+            lines.append("[\(entry.formattedTime)] [\(entry.level.rawValue)] [\(entry.category)] \(clean)")
         }
         try? lines.joined(separator: "\n").write(to: destination, atomically: true, encoding: .utf8)
         toastMessage = "Diagnostics exported"
     }
 
     func clearLogs() { logs.removeAll() }
+
+    func clearAllHistory() {
+        logs.removeAll()
+        aiTurns.removeAll()
+        recentDocuments.removeAll()
+        appliedPlans.removeAll()
+        redoPlans.removeAll()
+        explainText = ""
+        analysisText = ""
+        planSource = ""
+        UserDefaults.standard.removeObject(forKey: "aaira.recentDocuments")
+        toastMessage = "Processing history cleared"
+    }
 
     // MARK: - Recent documents
 

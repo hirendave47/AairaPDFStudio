@@ -31,6 +31,13 @@ actor PythonBridge {
         let details: JSONValue?
     }
 
+    struct VirtualEnvStatus: Sendable {
+        let path: String
+        let exists: Bool
+        let isLegacy: Bool
+        let isCustom: Bool
+    }
+
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
 
@@ -46,17 +53,70 @@ actor PythonBridge {
 
     static var applicationSupportDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("AairaPDFStudio", isDirectory: true)
+    }
+
+    static var legacyApplicationSupportDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("AIPDFEditor", isDirectory: true)
     }
 
-    static var defaultVirtualEnvironmentPython: URL {
-        applicationSupportDirectory.appendingPathComponent("python-env/bin/python")
+    static var defaultVirtualEnvironmentDirectory: URL {
+        applicationSupportDirectory.appendingPathComponent("python-env", isDirectory: true)
     }
 
-    static func resolvePythonExecutable(preferred: String?) -> String {
+    static var defaultVirtualEnvironmentPython: URL {
+        defaultVirtualEnvironmentDirectory.appendingPathComponent("bin/python")
+    }
+
+    static var legacyVirtualEnvironmentPython: URL {
+        legacyApplicationSupportDirectory.appendingPathComponent("python-env/bin/python")
+    }
+
+    static func expandPath(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return (trimmed as NSString).expandingTildeInPath
+    }
+
+    static func pythonInsideVirtualEnv(_ rawVenv: String?) -> String? {
+        guard let expanded = expandPath(rawVenv) else { return nil }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue {
+            return expanded
+        }
+        return URL(fileURLWithPath: expanded, isDirectory: true)
+            .appendingPathComponent("bin/python").path
+    }
+
+    static func virtualEnvironmentStatus(customVenv: String? = nil) -> VirtualEnvStatus {
+        let fm = FileManager.default
+        if let customPython = pythonInsideVirtualEnv(customVenv) {
+            return VirtualEnvStatus(
+                path: customPython,
+                exists: fm.isExecutableFile(atPath: customPython),
+                isLegacy: false,
+                isCustom: true
+            )
+        }
+        let primary = defaultVirtualEnvironmentPython.path
+        if fm.isExecutableFile(atPath: primary) {
+            return VirtualEnvStatus(path: primary, exists: true, isLegacy: false, isCustom: false)
+        }
+        let legacy = legacyVirtualEnvironmentPython.path
+        if fm.isExecutableFile(atPath: legacy) {
+            return VirtualEnvStatus(path: legacy, exists: true, isLegacy: true, isCustom: false)
+        }
+        return VirtualEnvStatus(path: primary, exists: false, isLegacy: false, isCustom: false)
+    }
+
+    static func resolvePythonExecutable(preferred: String?, virtualEnv: String? = nil) -> String {
         let candidates = [
-            preferred,
+            expandPath(preferred),
+            pythonInsideVirtualEnv(virtualEnv),
             defaultVirtualEnvironmentPython.path,
+            legacyVirtualEnvironmentPython.path,
             "/opt/homebrew/bin/python3",
             "/usr/local/bin/python3",
             "/usr/bin/python3"
@@ -79,8 +139,10 @@ actor PythonBridge {
         if let flat = Bundle.main.url(forResource: "main", withExtension: "py") {
             return flat
         }
-        let installed = applicationSupportDirectory.appendingPathComponent("engine/main.py")
-        if manager.fileExists(atPath: installed.path) { return installed }
+        for dir in [applicationSupportDirectory, legacyApplicationSupportDirectory] {
+            let installed = dir.appendingPathComponent("engine/main.py")
+            if manager.fileExists(atPath: installed.path) { return installed }
+        }
         return nil
     }
 
@@ -116,8 +178,17 @@ actor PythonBridge {
             timeout: timeout,
             environment: ["PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"]
         )
-        FileHandle.standardError.write(Data("[engine] request=\(json.prefix(600))\n[engine] stderr=\(result.stderr.suffix(900))\n".utf8))
 
+        AppLogger.log(
+            .debug,
+            category: "Engine",
+            message: "command=\(command) exit=\(result.exitCode) duration=\(String(format: "%.2fs", result.duration)) stderr=\(result.stderr.suffix(500))",
+            containsDocumentText: true
+        )
+
+        if result.cancelled {
+            throw CancellationError()
+        }
         if result.timedOut {
             throw EngineFailure(code: "timeout",
                                 message: "The PDF engine timed out after \(Int(timeout))s.",
@@ -126,7 +197,8 @@ actor PythonBridge {
         guard let data = result.stdout.data(using: .utf8), !data.isEmpty else {
             throw EngineFailure(code: "engine_crashed",
                                 message: "The PDF engine returned no output.",
-                                details: result.stderr.suffix(1200).description)
+                                details: AppLogger.sanitize(String(result.stderr.suffix(1000)),
+                                                            allowDocumentText: AppLogger.storeDocumentText))
         }
 
         let envelope: EngineResponse
@@ -135,26 +207,31 @@ actor PythonBridge {
         } catch {
             throw EngineFailure(code: "invalid_engine_response",
                                 message: "Could not decode the PDF engine response.",
-                                details: String(data: data, encoding: .utf8)?.suffix(800).description)
+                                details: AppLogger.sanitize(String(data: data, encoding: .utf8)?.suffix(800).description ?? "",
+                                                            allowDocumentText: AppLogger.storeDocumentText))
         }
 
         if !envelope.ok {
             if let engineError = envelope.error {
+                let detailsText: String?
+                if let raw = engineError.details {
+                    let rendered = raw.stringValue ?? raw.displayString
+                    detailsText = rendered.isEmpty ? nil : rendered
+                } else {
+                    detailsText = nil
+                }
                 throw EngineFailure(code: engineError.code,
                                     message: engineError.message,
-                                    details: engineError.details?.stringValue)
+                                    details: detailsText)
             }
-            throw EngineFailure(code: "engine_error", message: "The PDF engine reported a failure.",
-                                details: result.stderr.suffix(1000).description)
+            throw EngineFailure(code: "engine_error",
+                                message: "The PDF engine reported a failure.",
+                                details: AppLogger.sanitize(String(result.stderr.suffix(800)),
+                                                            allowDocumentText: AppLogger.storeDocumentText))
         }
         return envelope.data ?? .null
     }
 
-    /// Decodes an engine payload into a typed model.
-    ///
-    /// Two passes are required because some models rely on the automatic
-    /// `.convertFromSnakeCase` transformation while others (validation,
-    /// comparison, execution reports) declare explicit snake-case coding keys.
     nonisolated func decode<T: Decodable>(_ type: T.Type, from value: JSONValue) throws -> T {
         let data = try JSONEncoder().encode(value)
         let camel = JSONDecoder()
@@ -166,11 +243,48 @@ actor PythonBridge {
         return try plain.decode(T.self, from: data)
     }
 
-    func inspect(pdf: String, pythonExecutable: String) async throws -> PDFDocumentInfo {
-        let value = try await call(command: "inspect", pdf: pdf,
-                                   args: ["include_text": .bool(true)],
-                                   pythonExecutable: pythonExecutable)
+    func inspect(pdf: String,
+                 pythonExecutable: String,
+                 maxPDFBytes: Int? = nil,
+                 maxPageCount: Int? = nil,
+                 runSecondary: Bool = true) async throws -> PDFDocumentInfo {
+        var args: [String: JSONValue] = [
+            "include_text": .bool(true),
+            "run_secondary": .bool(runSecondary)
+        ]
+        if let maxPDFBytes, maxPDFBytes > 0 { args["max_pdf_bytes"] = .int(maxPDFBytes) }
+        if let maxPageCount, maxPageCount > 0 { args["max_page_count"] = .int(maxPageCount) }
+        let value = try await call(command: "inspect", pdf: pdf, args: args, pythonExecutable: pythonExecutable)
         return try decode(PDFDocumentInfo.self, from: value)
+    }
+
+    func validatePlan(_ plan: ModificationPlan,
+                      pageCount: Int,
+                      allowUserPaths: Bool = false,
+                      pythonExecutable: String) async throws -> JSONValue {
+        let data = try encoder.encode(plan)
+        let planValue = try JSONDecoder().decode(JSONValue.self, from: data)
+        return try await call(
+            command: "validate_plan",
+            args: [
+                "plan": planValue,
+                "page_count": .int(pageCount),
+                "allow_user_paths": .bool(allowUserPaths)
+            ],
+            pythonExecutable: pythonExecutable,
+            timeout: 30
+        )
+    }
+
+    func extractTables(pdf: String,
+                       pages: PageSpec? = nil,
+                       pythonExecutable: String) async throws -> JSONValue {
+        var args: [String: JSONValue] = [:]
+        if let pages {
+            let data = try encoder.encode(pages)
+            args["pages"] = try JSONDecoder().decode(JSONValue.self, from: data)
+        }
+        return try await call(command: "extract_tables", pdf: pdf, args: args, pythonExecutable: pythonExecutable)
     }
 
     func doctor(pythonExecutable: String) async throws -> JSONValue {

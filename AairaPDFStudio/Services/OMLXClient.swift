@@ -1,23 +1,83 @@
 import Foundation
 
+/// Serializes active local AI inference calls so multiple requests do not contend
+/// for unified memory on Apple Silicon.
+actor InferenceGate {
+    static let shared = InferenceGate()
+
+    private var busy = false
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        try await acquire()
+        defer { release() }
+        return try await operation()
+    }
+
+    private func acquire() async throws {
+        try Task.checkCancellation()
+        if !busy {
+            busy = true
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if !busy {
+                    busy = true
+                    continuation.resume()
+                } else {
+                    waiters.append((waiterID, continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let entry = waiters.remove(at: index)
+            entry.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func release() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.continuation.resume()
+        } else {
+            busy = false
+        }
+    }
+}
+
 /// Client for the locally hosted oMLX OpenAI-compatible server.
 actor OMLXClient {
     private var config: AIConfig
     private let session: URLSession
     private let localOnly: Bool
 
-    init(config: AIConfig, localOnly: Bool = true) {
+    init(config: AIConfig, localOnly: Bool = true, session: URLSession? = nil) {
         self.config = config
         self.localOnly = localOnly
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = config.timeout
-        configuration.timeoutIntervalForResource = config.timeout
-        configuration.waitsForConnectivity = false
-        session = URLSession(configuration: configuration)
+        if let session {
+            self.session = session
+        } else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = config.timeout
+            configuration.timeoutIntervalForResource = config.timeout
+            configuration.waitsForConnectivity = false
+            self.session = URLSession(configuration: configuration)
+        }
     }
 
     func updateConfig(_ newConfig: AIConfig) {
         config = newConfig
+    }
+
+    func currentConfig() -> AIConfig {
+        config
     }
 
     private func validateEndpoint(_ url: URL) throws {
@@ -25,9 +85,11 @@ actor OMLXClient {
         let host = url.host?.lowercased() ?? ""
         let loopback = ["127.0.0.1", "localhost", "::1"]
         guard loopback.contains(host) || host.hasSuffix(".local") else {
-            throw EngineFailure(code: "remote_blocked",
-                                message: "Local-only networking is enabled, so \(host) was blocked. Use a local oMLX endpoint or change the privacy setting.",
-                                details: nil)
+            throw EngineFailure(
+                code: "remote_blocked",
+                message: "Local-only networking is enabled, so \(host) was blocked. Use a local oMLX endpoint or change the privacy setting.",
+                details: nil
+            )
         }
     }
 
@@ -60,7 +122,7 @@ actor OMLXClient {
                                 details: nil)
         }
         try validateEndpoint(url)
-        let (data, response) = try await session.data(for: authorizedRequest(url: url, timeout: 30))
+        let (data, response) = try await performData(for: authorizedRequest(url: url, timeout: 30))
         try Self.validate(response: response, data: data)
         do {
             let decoded = try JSONDecoder().decode(ModelList.self, from: data)
@@ -103,13 +165,26 @@ actor OMLXClient {
                                 details: nil)
         }
         try validateEndpoint(url)
-        let modelName = model ?? config.reasoningModel
-        guard !modelName.trimmingCharacters(in: .whitespaces).isEmpty else {
-            throw EngineFailure(code: "no_model",
-                                message: "No reasoning model is selected. Choose a model in Settings.",
-                                details: nil)
+
+        let containsImages = messages.contains(where: \.hasImages)
+        let rawModel = model ?? (containsImages ? config.visionModel : config.reasoningModel)
+        let modelName = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !modelName.isEmpty else {
+            if containsImages {
+                throw EngineFailure(
+                    code: "vision_unsupported",
+                    message: "No vision-capable model is configured for scanned-page image input. Choose a vision model in Settings.",
+                    details: nil
+                )
+            }
+            throw EngineFailure(
+                code: "no_model",
+                message: "No reasoning model is selected. Choose a model from your local oMLX server in Settings.",
+                details: nil
+            )
         }
 
+        let serializedMessages = messages.map { $0.toAPIDictionary() }
         var formats: [[String: Any]?] = [nil]
         if let jsonSchema, config.useStructuredOutput {
             formats = [
@@ -120,35 +195,49 @@ actor OMLXClient {
             ]
         }
 
-        // Reasoning-style models (Qwen 3/4, DeepSeek, ...) can spend the whole
-        // token budget on `reasoning_content` and leave `content` empty. Ask the
-        // chat template to skip thinking, but fall back cleanly if this server
-        // build does not understand the extra parameter.
+        let resolvedTemp = temperature ?? config.temperature
+        let resolvedMaxTokens = maxTokens ?? config.maxTokens
         let templateModes: [Bool] = disableThinking ? [true, false] : [false]
-        var lastError: Error?
+        let requestBase = authorizedRequest(url: url)
 
-        templateLoop: for disableThinkingMode in templateModes {
+        var preparedBodies: [(disableThinking: Bool, hasFormat: Bool, data: Data)] = []
+        for disableThinkingMode in templateModes {
             for responseFormat in formats {
                 var body: [String: Any] = [
                     "model": modelName,
-                    "messages": messages.map { ["role": $0.role, "content": $0.content] },
-                    "temperature": temperature ?? config.temperature,
-                    "max_tokens": maxTokens ?? config.maxTokens,
+                    "messages": serializedMessages,
+                    "temperature": resolvedTemp,
+                    "max_tokens": resolvedMaxTokens,
                     "stream": false
                 ]
                 if disableThinkingMode {
                     body["chat_template_kwargs"] = ["enable_thinking": false]
                 }
-                if let responseFormat { body["response_format"] = responseFormat }
+                if let responseFormat {
+                    body["response_format"] = responseFormat
+                }
+                let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+                preparedBodies.append((disableThinkingMode, responseFormat != nil, data))
+            }
+        }
 
-                var request = authorizedRequest(url: url)
+        let sessionRef = session
+        let immutableBodies = preparedBodies
+        return try await InferenceGate.shared.withPermit {
+            var lastError: Error?
+            var skipThinkingMode = false
+            for entry in immutableBodies {
+                try Task.checkCancellation()
+                if entry.disableThinking && skipThinkingMode { continue }
+
+                var request = requestBase
                 request.httpMethod = "POST"
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+                request.httpBody = entry.data
 
                 let start = Date()
                 do {
-                    let (data, response) = try await session.data(for: request)
+                    let (data, response) = try await Self.executeData(request, on: sessionRef)
                     try Self.validate(response: response, data: data)
                     let completion = try JSONDecoder().decode(ChatCompletion.self, from: data)
                     let message = completion.choices.first?.message
@@ -157,7 +246,6 @@ actor OMLXClient {
                     if content.isEmpty,
                        let reasoning = message?.reasoningContent,
                        let salvaged = Self.lastJSONObject(in: reasoning) {
-                        // Thinking-only reply: recover the final JSON object.
                         content = salvaged
                     }
                     guard !content.isEmpty else {
@@ -169,30 +257,32 @@ actor OMLXClient {
                                       model: completion.model ?? modelName,
                                       usage: completion.usage,
                                       duration: Date().timeIntervalSince(start),
-                                      usedStructuredOutput: responseFormat != nil)
+                                      usedStructuredOutput: entry.hasFormat)
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     lastError = error
                     guard let failure = error as? EngineFailure else { throw error }
                     switch failure.code {
                     case "unsupported_parameter":
-                        // The server rejected `chat_template_kwargs`; retry the
-                        // whole format matrix without it.
-                        if disableThinkingMode { continue templateLoop }
+                        if entry.disableThinking {
+                            skipThinkingMode = true
+                            continue
+                        }
                         throw error
                     case "server_error":
-                        continue // retry with a simpler response format
+                        continue
                     default:
                         throw error
                     }
                 }
             }
+            throw lastError ?? EngineFailure(code: "request_failed",
+                                             message: "The oMLX request failed.", details: nil)
         }
-        throw lastError ?? EngineFailure(code: "request_failed",
-                                         message: "The oMLX request failed.", details: nil)
     }
 
-    /// Extracts the last balanced `{...}` object from free-form text. Used as a
-    /// last-resort fallback when a reasoning model leaves `content` empty.
+    /// Extracts the last balanced `{...}` object from free-form text.
     static func lastJSONObject(in text: String) -> String? {
         let chars = Array(text)
         var end = chars.count - 1
@@ -219,62 +309,150 @@ actor OMLXClient {
         return nil
     }
 
-    /// Streaming chat used for readable explanations (server-sent events).
+    /// Streaming chat used for readable explanations (server-sent events), with
+    /// automatic retry without `chat_template_kwargs` if rejected.
     func streamChat(messages: [ChatMessage],
                     model: String? = nil,
+                    maxTokens: Int? = nil,
                     onDelta: @escaping @Sendable (String) -> Void) async throws -> ChatResult {
         guard let url = chatURL else {
             throw EngineFailure(code: "invalid_url",
                                 message: "The oMLX base URL is not valid.", details: nil)
         }
         try validateEndpoint(url)
-        var request = authorizedRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = [
-            "model": model ?? config.reasoningModel,
-            "messages": messages.map { ["role": $0.role, "content": $0.content] },
-            "temperature": config.temperature,
-            "max_tokens": config.maxTokens,
-            "stream": true,
-            "chat_template_kwargs": ["enable_thinking": false]
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let start = Date()
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw EngineFailure(code: "server_error",
-                                message: "oMLX returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0).",
+        let modelName = (model ?? config.reasoningModel).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !modelName.isEmpty else {
+            throw EngineFailure(code: "no_model",
+                                message: "No reasoning model is selected. Choose a model in Settings.",
                                 details: nil)
         }
 
-        var content = ""
-        var reasoning = ""
-        for try await line in bytes.lines {
-            guard line.hasPrefix("data:") else { continue }
-            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if payload == "[DONE]" { break }
-            guard let data = payload.data(using: .utf8),
-                  let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data) else { continue }
-            if let delta = chunk.choices.first?.delta.reasoningContent, !delta.isEmpty {
-                reasoning += delta
+        let serializedMessages = messages.map { $0.toAPIDictionary() }
+        let temp = config.temperature
+        let limit = maxTokens ?? config.maxTokens
+        let requestBase = authorizedRequest(url: url)
+
+        var bodies: [(disableThinking: Bool, data: Data)] = []
+        for disableThinking in [true, false] {
+            var body: [String: Any] = [
+                "model": modelName,
+                "messages": serializedMessages,
+                "temperature": temp,
+                "max_tokens": limit,
+                "stream": true
+            ]
+            if disableThinking {
+                body["chat_template_kwargs"] = ["enable_thinking": false]
             }
-            if let delta = chunk.choices.first?.delta.content, !delta.isEmpty {
-                content += delta
-                onDelta(delta)
+            bodies.append((disableThinking, try JSONSerialization.data(withJSONObject: body)))
+        }
+
+        let sessionRef = session
+        let immutableBodies = bodies
+        return try await InferenceGate.shared.withPermit {
+            for attempt in immutableBodies {
+                try Task.checkCancellation()
+                var request = requestBase
+                request.httpMethod = "POST"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = attempt.data
+
+                let start = Date()
+                let bytes: URLSession.AsyncBytes
+                let response: URLResponse
+                do {
+                    (bytes, response) = try await sessionRef.bytes(for: request)
+                } catch {
+                    throw Self.mapNetworkError(error)
+                }
+
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    var errorBytes = Data()
+                    for try await byte in bytes {
+                        errorBytes.append(byte)
+                        if errorBytes.count >= 1024 { break }
+                    }
+                    do {
+                        try Self.validate(response: response, data: errorBytes)
+                    } catch let failure as EngineFailure
+                        where failure.code == "unsupported_parameter" && attempt.disableThinking {
+                        continue
+                    }
+                }
+
+                var content = ""
+                var reasoning = ""
+                for try await line in bytes.lines {
+                    try Task.checkCancellation()
+                    guard line.hasPrefix("data:") else { continue }
+                    let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                    if payload == "[DONE]" { break }
+                    guard let data = payload.data(using: .utf8),
+                          let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data) else { continue }
+                    if let delta = chunk.choices.first?.delta.reasoningContent, !delta.isEmpty {
+                        reasoning += delta
+                    }
+                    if let delta = chunk.choices.first?.delta.content, !delta.isEmpty {
+                        content += delta
+                        onDelta(delta)
+                    }
+                }
+                if content.isEmpty, let salvaged = Self.lastJSONObject(in: reasoning) {
+                    content = salvaged
+                }
+                if content.isEmpty, !reasoning.isEmpty {
+                    content = reasoning
+                    onDelta(reasoning)
+                }
+                return ChatResult(content: content,
+                                  model: modelName,
+                                  usage: nil,
+                                  duration: Date().timeIntervalSince(start),
+                                  usedStructuredOutput: false)
             }
+            throw EngineFailure(code: "request_failed",
+                                message: "The streaming oMLX request failed.",
+                                details: nil)
         }
-        if content.isEmpty, let salvaged = Self.lastJSONObject(in: reasoning) {
-            content = salvaged
+    }
+
+    private func performData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await Self.executeData(request, on: session)
+    }
+
+    private static func executeData(_ request: URLRequest, on session: URLSession) async throws -> (Data, URLResponse) {
+        do {
+            return try await session.data(for: request)
+        } catch {
+            throw mapNetworkError(error)
         }
-        if content.isEmpty, !reasoning.isEmpty {
-            content = reasoning
-            onDelta(reasoning)
+    }
+
+    private static func mapNetworkError(_ error: Error) -> Error {
+        if error is CancellationError { return error }
+        guard let urlError = error as? URLError else { return error }
+        switch urlError.code {
+        case .cancelled:
+            return CancellationError()
+        case .timedOut:
+            return EngineFailure(
+                code: "timeout",
+                message: "The local oMLX server timed out before completing the response.",
+                details: urlError.localizedDescription
+            )
+        case .cannotConnectToHost, .cannotFindHost, .notConnectedToInternet, .networkConnectionLost:
+            return EngineFailure(
+                code: "server_offline",
+                message: "Could not reach the local oMLX server. Make sure it is running and check the base URL in Settings.",
+                details: urlError.localizedDescription
+            )
+        default:
+            return EngineFailure(
+                code: "network_error",
+                message: "Network error communicating with oMLX: \(urlError.localizedDescription)",
+                details: nil
+            )
         }
-        return ChatResult(content: content, model: model ?? config.reasoningModel,
-                          usage: nil, duration: Date().timeIntervalSince(start),
-                          usedStructuredOutput: false)
     }
 
     private struct StreamChunk: Decodable {
@@ -316,26 +494,48 @@ actor OMLXClient {
         guard (200..<300).contains(http.statusCode) else {
             let body = String(data: data, encoding: .utf8) ?? ""
             let detail = body.prefix(700).description
-            if http.statusCode == 404 {
-                throw EngineFailure(code: "model_not_found",
-                                    message: "oMLX could not find the requested model or endpoint (HTTP 404).",
-                                    details: detail)
-            }
             let lowered = body.lowercased()
+            if http.statusCode == 404 {
+                if lowered.contains("model") {
+                    throw EngineFailure(
+                        code: "model_not_found",
+                        message: "oMLX could not find the selected model (HTTP 404). Refresh models in Settings.",
+                        details: detail
+                    )
+                }
+                throw EngineFailure(
+                    code: "endpoint_not_found",
+                    message: "oMLX returned HTTP 404 for the endpoint. Verify the base URL ends with /v1.",
+                    details: detail
+                )
+            }
             if http.statusCode == 400 || http.statusCode == 422 {
                 if lowered.contains("chat_template_kwargs") || lowered.contains("enable_thinking")
                     || lowered.contains("extra fields") || lowered.contains("unknown field") {
-                    throw EngineFailure(code: "unsupported_parameter",
-                                        message: "This oMLX build rejected the thinking-control parameter.",
-                                        details: detail)
+                    throw EngineFailure(
+                        code: "unsupported_parameter",
+                        message: "This oMLX build rejected the thinking-control parameter.",
+                        details: detail
+                    )
                 }
-                throw EngineFailure(code: "server_error",
-                                    message: "oMLX rejected the request (HTTP \(http.statusCode)).",
-                                    details: detail)
+                if lowered.contains("image") && (lowered.contains("support") || lowered.contains("multimodal") || lowered.contains("vision")) {
+                    throw EngineFailure(
+                        code: "vision_unsupported",
+                        message: "The selected model does not accept image inputs. Choose a vision-capable model in Settings.",
+                        details: detail
+                    )
+                }
+                throw EngineFailure(
+                    code: "server_error",
+                    message: "oMLX rejected the request (HTTP \(http.statusCode)).",
+                    details: detail
+                )
             }
-            throw EngineFailure(code: "server_error",
-                                message: "oMLX returned HTTP \(http.statusCode).",
-                                details: detail)
+            throw EngineFailure(
+                code: "server_error",
+                message: "oMLX returned HTTP \(http.statusCode).",
+                details: detail
+            )
         }
     }
 }

@@ -11,38 +11,73 @@ actor PDFValidationService {
             pdf: url.path,
             args: ["expected": .object(expected)],
             pythonExecutable: pythonExecutable,
-            timeout: 300)
-        return try await PythonBridge.shared.decode(ValidationReport.self, from: value)
+            timeout: 300
+        )
+        return try PythonBridge.shared.decode(ValidationReport.self, from: value)
+    }
+
+    func validatePlan(_ plan: ModificationPlan,
+                      pageCount: Int,
+                      allowUserPaths: Bool = false,
+                      pythonExecutable: String) async -> [PlanIssue] {
+        do {
+            let result = try await PythonBridge.shared.validatePlan(
+                plan,
+                pageCount: pageCount,
+                allowUserPaths: allowUserPaths,
+                pythonExecutable: pythonExecutable
+            )
+            if let valid = result["valid"]?.boolValue, !valid {
+                return [PlanIssue(
+                    severity: .error,
+                    message: "Engine schema validation rejected the plan.",
+                    operationID: nil
+                )]
+            }
+            return []
+        } catch is CancellationError {
+            return []
+        } catch let failure as EngineFailure {
+            if ["missing_engine", "missing_executable", "spawn_failed", "engine_crashed"].contains(failure.code) {
+                return [PlanIssue(
+                    severity: .warning,
+                    message: "Secondary Python plan validation could not run: \(failure.message)",
+                    operationID: nil
+                )]
+            }
+            return [PlanIssue(
+                severity: .error,
+                message: "Engine validation: \(failure.message)",
+                operationID: nil
+            )]
+        } catch {
+            return [PlanIssue(
+                severity: .warning,
+                message: "Secondary Python plan validation unavailable: \(error.localizedDescription)",
+                operationID: nil
+            )]
+        }
     }
 
     func compare(original: URL,
                  modified: URL,
                  pythonExecutable: String,
-                 dpi: Int = 100) async throws -> ComparisonReport {
+                 dpi: Int = 100,
+                 previewDirectory: URL? = nil) async throws -> ComparisonReport {
+        var args: [String: JSONValue] = [
+            "original": .string(original.path),
+            "modified": .string(modified.path),
+            "dpi": .int(dpi)
+        ]
+        if let previewDirectory {
+            args["preview_dir"] = .string(previewDirectory.path)
+        }
         let value = try await PythonBridge.shared.call(
             command: "compare",
-            args: ["original": .string(original.path),
-                   "modified": .string(modified.path),
-                   "dpi": .int(dpi)],
+            args: args,
             pythonExecutable: pythonExecutable,
-            timeout: 300)
-        return try await PythonBridge.shared.decode(ComparisonReport.self, from: value)
-    }
-
-    func structuralSummary(url: URL) async -> [String: String] {
-        let pdfinfo = "/opt/homebrew/bin/pdfinfo"
-        guard FileManager.default.isExecutableFile(atPath: pdfinfo),
-              let result = try? await ProcessRunner.shared.run(executable: pdfinfo,
-                                                               arguments: [url.path],
-                                                               timeout: 30) else { return [:] }
-        var output: [String: String] = [:]
-        for line in result.stdout.split(separator: "\n") {
-            let parts = line.split(separator: ":", maxSplits: 1)
-            if parts.count == 2 {
-                output[parts[0].trimmingCharacters(in: .whitespaces).lowercased()] =
-                    parts[1].trimmingCharacters(in: .whitespaces)
-            }
-        }
-        return output
+            timeout: 300
+        )
+        return try PythonBridge.shared.decode(ComparisonReport.self, from: value)
     }
 }

@@ -10,7 +10,7 @@ struct AIEditorPanel: View {
         "Remove the text “UNSIGNED CORRECTED DRAFT”",
         "Add page numbers at the bottom centre",
         "Add a DRAFT watermark at 10% opacity",
-        "Add the footer “Confidential · TLG Gaming India LLP”"
+        "Add the footer “Confidential · Internal Review”"
     ]
 
     var body: some View {
@@ -22,8 +22,11 @@ struct AIEditorPanel: View {
                     modelSection
                     instructionSection
                     actionSection
-                    if state.progressMessage != nil || state.isPlanning || state.isExecuting || state.isRunningOCR {
+                    if state.progressMessage != nil || state.isBusy {
                         progressSection
+                    }
+                    if !state.analysisText.isEmpty || state.isAnalyzing {
+                        analysisSection
                     }
                     if let plan = state.plan {
                         planSection(plan)
@@ -46,15 +49,26 @@ struct AIEditorPanel: View {
         .background(.thinMaterial)
         .sheet(isPresented: $showDetails) {
             if let plan = state.plan {
-                OperationReviewView(plan: plan, issues: state.planIssues,
-                                    validation: state.validationReport,
-                                    rawResponse: state.planSource)
-                    .environmentObject(state)
+                OperationReviewView(
+                    plan: plan,
+                    issues: state.planIssues,
+                    validation: state.validationReport,
+                    rawResponse: state.planSource
+                )
+                .environmentObject(state)
             }
         }
         .sheet(isPresented: $showHistory) {
             AIResponseHistoryView()
                 .environmentObject(state)
+        }
+        .alert("Confirm applying changes", isPresented: $state.requiresApplyConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Apply Anyway", role: .destructive) {
+                state.confirmApplyPlan()
+            }
+        } message: {
+            Text(state.applyConfirmationMessage)
         }
     }
 
@@ -74,6 +88,7 @@ struct AIEditorPanel: View {
             }
             .buttonStyle(.borderless)
             .help("Refresh models from oMLX")
+            .accessibilityLabel("Refresh local AI models")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -140,13 +155,47 @@ struct AIEditorPanel: View {
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
             }
             .menuStyle(.borderlessButton)
+            .accessibilityLabel("Reasoning model selector")
 
             if showAdvancedModel {
+                let visionModels = state.aiModels.filter(\.isVisionCapable)
+                let otherModels = state.aiModels.filter { !$0.isVisionCapable }
                 Menu {
-                    Text("Vision is used only for complex layouts")
-                    ForEach(state.aiModels.filter(\.isVisionCapable)) { model in
-                        Button(model.id) {
-                            state.updateAIConfig { $0.visionModel = model.id }
+                    Button {
+                        state.setVisionModel("")
+                    } label: {
+                        if state.selectedVisionModel.isEmpty {
+                            Label("None (OCR text only)", systemImage: "checkmark")
+                        } else {
+                            Text("None (OCR text only)")
+                        }
+                    }
+                    if !visionModels.isEmpty {
+                        Divider()
+                        ForEach(visionModels) { model in
+                            Button {
+                                state.setVisionModel(model.id)
+                            } label: {
+                                if model.id == state.selectedVisionModel {
+                                    Label(model.id, systemImage: "checkmark")
+                                } else {
+                                    Text(model.id)
+                                }
+                            }
+                        }
+                    }
+                    if !otherModels.isEmpty {
+                        Divider()
+                        ForEach(otherModels) { model in
+                            Button {
+                                state.setVisionModel(model.id)
+                            } label: {
+                                if model.id == state.selectedVisionModel {
+                                    Label(model.id, systemImage: "checkmark")
+                                } else {
+                                    Text(model.id)
+                                }
+                            }
                         }
                     }
                 } label: {
@@ -165,6 +214,7 @@ struct AIEditorPanel: View {
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                 }
                 .menuStyle(.borderlessButton)
+                .accessibilityLabel("Vision model selector")
             }
         }
     }
@@ -219,7 +269,7 @@ struct AIEditorPanel: View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Button {
-                    Task { await state.generatePlan() }
+                    state.startGeneratePlan()
                 } label: {
                     Label("Generate Plan", systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
@@ -230,7 +280,7 @@ struct AIEditorPanel: View {
                 .help("Ask the local model to propose a validated modification plan (⌘↩)")
 
                 Button {
-                    Task { await state.applyPlan() }
+                    state.requestApplyPlan()
                 } label: {
                     Label("Apply", systemImage: "checkmark.seal")
                 }
@@ -242,27 +292,38 @@ struct AIEditorPanel: View {
             }
             HStack(spacing: 8) {
                 Button {
-                    Task { await state.runOCR() }
+                    state.startAnalyzeDocument()
+                } label: {
+                    Label("Analyze", systemImage: "doc.text.magnifyingglass")
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .disabled(state.documentInfo == nil || state.isBusy)
+                .help("Summarize the document structure and key extracted content")
+
+                Button {
+                    state.startOCR()
                 } label: {
                     Label("OCR", systemImage: "text.viewfinder")
                 }
                 .buttonStyle(.borderless)
                 .font(.caption)
-                .disabled(state.documentInfo == nil || state.isRunningOCR)
-                .help("Recognise text on scanned pages with Apple Vision")
+                .disabled(state.documentInfo == nil || state.isBusy)
+                .help("Recognise text on scanned pages")
 
                 Button {
-                    Task { await state.explainPlan() }
+                    state.startExplainPlan()
                 } label: {
                     Label("Explain", systemImage: "text.bubble")
                 }
                 .buttonStyle(.borderless)
                 .font(.caption)
                 .disabled(state.plan == nil || state.isExplaining)
+                .help("Explain the current modification plan in plain language")
 
                 Spacer()
 
-                if state.isPlanning || state.isExecuting || state.isRunningOCR {
+                if state.isBusy || state.isExplaining {
                     Button(role: .destructive) {
                         state.cancelCurrentWork()
                     } label: {
@@ -283,20 +344,32 @@ struct AIEditorPanel: View {
         let total = state.plan?.operations.count ?? 0
         let enabled = state.enabledOperationIDs.count
         if total == 0 { return "No plan yet" }
-        return "\(enabled)/\(total) operations selected"
+        return "\(enabled)/\(total) selected"
     }
 
     private var canGenerate: Bool {
-        state.documentInfo != nil && !state.instruction.trimmingCharacters(in: .whitespaces).isEmpty
-            && !state.isPlanning && !state.isExecuting
+        state.documentInfo != nil
+            && !state.instruction.trimmingCharacters(in: .whitespaces).isEmpty
+            && !state.isBusy
+    }
+
+    private var hasBlockingPlanError: Bool {
+        state.planIssues.contains { issue in
+            guard issue.severity == .error else { return false }
+            guard let opID = issue.operationID else { return true }
+            return state.enabledOperationIDs.contains(opID)
+        }
     }
 
     private var canApply: Bool {
-        state.documentInfo != nil && !state.isExecuting
-            && (state.activePlan != nil || !state.appliedPlans.isEmpty)
+        guard state.documentInfo != nil, !state.isBusy else { return false }
+        if state.activePlan != nil {
+            return !hasBlockingPlanError
+        }
+        return !state.appliedPlans.isEmpty
     }
 
-    // MARK: - Progress
+    // MARK: - Progress & Analysis
 
     private var progressSection: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -317,6 +390,27 @@ struct AIEditorPanel: View {
         .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
     }
 
+    private var analysisSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SectionHeader("Document analysis", systemImage: "doc.text.magnifyingglass") {
+                if state.isAnalyzing {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button("Clear") { state.analysisText = "" }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                }
+            }
+            Text(state.analysisText.isEmpty ? "Analyzing…" : state.analysisText)
+                .font(.caption)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
+
     // MARK: - Plan
 
     private func planSection(_ plan: ModificationPlan) -> some View {
@@ -335,6 +429,7 @@ struct AIEditorPanel: View {
                     }
                     .menuStyle(.borderlessButton)
                     .frame(width: 20)
+                    .accessibilityLabel("Operation selection options")
                 }
             }
 
@@ -379,6 +474,7 @@ struct AIEditorPanel: View {
             ))
             .toggleStyle(.checkbox)
             .labelsHidden()
+            .accessibilityLabel("Include \(operation.displayTitle)")
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
@@ -402,8 +498,10 @@ struct AIEditorPanel: View {
             }
             Spacer(minLength: 0)
             Button {
-                if let page = ModificationPlanValidator.targetPages(operation,
-                                                                   pageCount: state.documentInfo?.pageCount ?? 1).first {
+                if let page = ModificationPlanValidator.targetPages(
+                    operation,
+                    pageCount: state.documentInfo?.pageCount ?? 1
+                ).first {
                     state.currentPage = page
                 }
             } label: {
@@ -411,6 +509,7 @@ struct AIEditorPanel: View {
             }
             .buttonStyle(.borderless)
             .help("Show affected page")
+            .accessibilityLabel("Jump to affected page")
         }
         .opacity(enabled ? 1 : 0.55)
         .padding(6)
@@ -419,17 +518,37 @@ struct AIEditorPanel: View {
 
     // MARK: - Result & validation
 
+    private func validationTint(_ report: ValidationReport?) -> Color {
+        guard let report else { return .secondary }
+        if report.failed { return .red }
+        return report.warnings.isEmpty ? .green : .orange
+    }
+
     private func resultSection(_ result: ExecutionResult) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            SectionHeader("Validation & export", systemImage: "checkmark.shield")
-            if let verification = result.verification {
+        let activeReport = state.validationReport ?? result.verification
+        let tint = validationTint(activeReport)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            SectionHeader("Validation & export", systemImage: "checkmark.shield") {
+                Button("Re-validate") {
+                    state.startRetryValidation()
+                }
+                .buttonStyle(.link)
+                .font(.caption2)
+                .disabled(state.isBusy)
+            }
+
+            if let verification = activeReport {
                 HStack(spacing: 6) {
-                    StatusDot(color: verification.status == "passed" ? .green : .orange)
+                    StatusDot(color: tint)
                     Text("Output validation \(verification.status)")
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(verification.failed ? .red : .primary)
                     Spacer()
-                    Badge(text: "\(verification.checks.count) checks",
-                          color: verification.status == "passed" ? .green : .orange)
+                    Badge(
+                        text: "\(verification.passes.count)✓ \(verification.warnings.count)⚠ \(verification.failures.count)✕",
+                        color: tint
+                    )
                 }
                 ForEach(verification.failures) { check in
                     InfoBanner(text: "\(check.name): \(check.detail)", color: .red, icon: "xmark.octagon")
@@ -437,12 +556,19 @@ struct AIEditorPanel: View {
                 ForEach(verification.warnings) { check in
                     InfoBanner(text: "\(check.name): \(check.detail)", color: .orange)
                 }
+                if verification.failed {
+                    Text("Export is disabled until verification passes.")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
             }
+
             if let comparison = result.comparison {
                 Text(comparison.summaryText)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+
             HStack(spacing: 8) {
                 Button {
                     state.exportOutput()
@@ -451,6 +577,8 @@ struct AIEditorPanel: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(!state.canExport)
+                .help(state.canExport ? "Export the validated modified PDF" : "Blocked because validation failed")
 
                 Button {
                     state.exportReport()
@@ -459,20 +587,46 @@ struct AIEditorPanel: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+
                 Spacer()
                 Text(String(format: "%.1f s", result.duration))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            if let output = result.outputURL as URL? {
-                Text(output.lastPathComponent)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+
+            if !result.sideOutputs.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Additional outputs")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(result.sideOutputs, id: \.self) { fileURL in
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(fileURL.lastPathComponent)
+                                .font(.system(size: 10, design: .monospaced))
+                                .lineLimit(1)
+                            Spacer()
+                            Button("Reveal") { state.revealSideOutput(fileURL) }
+                                .buttonStyle(.link)
+                                .font(.caption2)
+                            Button("Save…") { state.exportSideOutput(fileURL) }
+                                .buttonStyle(.link)
+                                .font(.caption2)
+                        }
+                    }
+                }
             }
+
+            Text(result.outputURL.lastPathComponent)
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
         }
         .padding(10)
-        .background(Color.green.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var explanationSection: some View {

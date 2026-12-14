@@ -26,7 +26,17 @@ if [[ ! -d "$APP" ]]; then
     exit 1
 fi
 
-rm -rf "$OUTPUT/Aaira PDF Studio.app"
+STAGED="$OUTPUT/Aaira PDF Studio.app"
+rm -rf "$STAGED"
 cp -R "$APP" "$OUTPUT/"
-echo "Staged: $OUTPUT/Aaira PDF Studio.app"
-codesign --force --deep --sign - "$OUTPUT/Aaira PDF Studio.app" 2>/dev/null || true
+
+# Strip development test files and Python bytecode caches before signing.
+PY_RES="$STAGED/Contents/Resources/Python"
+if [[ -d "$PY_RES" ]]; then
+    rm -rf "$PY_RES/tests" "$PY_RES/.pytest_cache"
+    find "$PY_RES" -type d -name "__pycache__" -exec rm -rf {} +
+    find "$PY_RES" -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
+fi
+
+echo "Staged: $STAGED"
+codesign --force --deep --sign - "$STAGED" 2>/dev/null || true

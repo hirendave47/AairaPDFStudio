@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 struct DocumentIntegrityService {
@@ -35,23 +36,45 @@ struct WorkspaceJob: Identifiable, Sendable {
     var previewDirectory: URL { directory.appendingPathComponent("previews", isDirectory: true) }
 }
 
-/// Owns the private, job-scoped workspace used for every operation. Originals
-/// are never opened for writing.
+/// Owns the private, job-scoped workspace and SHA-256 caches. Originals are
+/// never opened for writing.
 actor WorkspaceManager {
     static let shared = WorkspaceManager()
 
     private let manager = FileManager.default
+    private var customRootPath: String = ""
+
+    func configure(workingDirectory: String) {
+        customRootPath = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var rootDirectory: URL {
-        PythonBridge.applicationSupportDirectory
+        if let expanded = PythonBridge.expandPath(customRootPath) {
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        return PythonBridge.applicationSupportDirectory
     }
 
     var jobsDirectory: URL {
         rootDirectory.appendingPathComponent("jobs", isDirectory: true)
     }
 
+    var cachesDirectory: URL {
+        rootDirectory.appendingPathComponent("caches", isDirectory: true)
+    }
+
+    var inspectionCacheDirectory: URL {
+        cachesDirectory.appendingPathComponent("inspect", isDirectory: true)
+    }
+
+    var ocrCacheDirectory: URL {
+        cachesDirectory.appendingPathComponent("ocr", isDirectory: true)
+    }
+
     func prepare() throws {
         try manager.createDirectory(at: jobsDirectory, withIntermediateDirectories: true)
+        try manager.createDirectory(at: inspectionCacheDirectory, withIntermediateDirectories: true)
+        try manager.createDirectory(at: ocrCacheDirectory, withIntermediateDirectories: true)
     }
 
     func createJob(sourceURL: URL) throws -> WorkspaceJob {
@@ -73,38 +96,129 @@ actor WorkspaceManager {
     }
 
     func writeReport(_ report: [String: JSONValue], to job: WorkspaceJob) throws {
-        let data = try JSONEncoder().encode(JSONValue.object(report))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(JSONValue.object(report))
         try data.write(to: job.reportURL, options: .atomic)
     }
 
+    // MARK: - SHA-256 inspection & OCR caches
+
+    private func safeKey(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        return raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }.reduce(into: "") { $0.append($1) }
+    }
+
+    func cachedInspection(sha256: String, expectedPath: String, expectedSize: Int) -> PDFDocumentInfo? {
+        let url = inspectionCacheDirectory.appendingPathComponent("\(safeKey(sha256)).json")
+        guard let data = try? Data(contentsOf: url),
+              let info = try? JSONDecoder().decode(PDFDocumentInfo.self, from: data),
+              info.sha256 == sha256,
+              info.fileSize == expectedSize,
+              info.path == expectedPath else {
+            return nil
+        }
+        return info
+    }
+
+    func saveInspection(_ info: PDFDocumentInfo) {
+        try? manager.createDirectory(at: inspectionCacheDirectory, withIntermediateDirectories: true)
+        let url = inspectionCacheDirectory.appendingPathComponent("\(safeKey(info.sha256)).json")
+        if let data = try? JSONEncoder().encode(info) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func cachedOCR(sha256: String,
+                   page: Int,
+                   engine: String,
+                   dpi: Int,
+                   languageKey: String,
+                   preprocessKey: String) -> OCRPageResult? {
+        let name = "\(safeKey(sha256))-p\(page)-\(safeKey(engine))-\(dpi)-\(safeKey(languageKey))-\(safeKey(preprocessKey)).json"
+        let url = ocrCacheDirectory.appendingPathComponent(name)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(OCRPageResult.self, from: data)
+    }
+
+    func saveOCR(_ result: OCRPageResult,
+                 sha256: String,
+                 engine: String,
+                 dpi: Int,
+                 languageKey: String,
+                 preprocessKey: String) {
+        try? manager.createDirectory(at: ocrCacheDirectory, withIntermediateDirectories: true)
+        let name = "\(safeKey(sha256))-p\(result.page)-\(safeKey(engine))-\(dpi)-\(safeKey(languageKey))-\(safeKey(preprocessKey)).json"
+        let url = ocrCacheDirectory.appendingPathComponent(name)
+        if let data = try? JSONEncoder().encode(result) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    // MARK: - Maintenance & resource monitoring
+
+    func availableDiskBytes() -> Int64? {
+        let probe = manager.fileExists(atPath: rootDirectory.path)
+            ? rootDirectory
+            : rootDirectory.deletingLastPathComponent()
+        guard let values = try? probe.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ]) else { return nil }
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let standard = values.volumeAvailableCapacity {
+            return Int64(standard)
+        }
+        return nil
+    }
+
+    nonisolated static func currentMemoryMB() -> Double {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+        let kerr = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), rebound, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS else { return 0 }
+        return Double(info.resident_size) / 1_048_576.0
+    }
+
     func cleanupOlderThan(days: Int) throws -> Int {
-        guard days > 0, manager.fileExists(atPath: jobsDirectory.path) else { return 0 }
+        guard days > 0 else { return 0 }
         let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
         var removed = 0
-        for item in try manager.contentsOfDirectory(at: jobsDirectory,
-                                                    includingPropertiesForKeys: [.contentModificationDateKey]) {
-            let date = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if date < cutoff {
-                try? manager.removeItem(at: item)
-                removed += 1
+        for folder in [jobsDirectory, inspectionCacheDirectory, ocrCacheDirectory] where manager.fileExists(atPath: folder.path) {
+            for item in try manager.contentsOfDirectory(at: folder,
+                                                        includingPropertiesForKeys: [.contentModificationDateKey]) {
+                let date = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if date < cutoff {
+                    try? manager.removeItem(at: item)
+                    removed += 1
+                }
             }
         }
         return removed
     }
 
     func removeAllJobs() throws {
-        guard manager.fileExists(atPath: jobsDirectory.path) else { return }
-        for item in try manager.contentsOfDirectory(at: jobsDirectory, includingPropertiesForKeys: nil) {
-            try? manager.removeItem(at: item)
+        for folder in [jobsDirectory, cachesDirectory] where manager.fileExists(atPath: folder.path) {
+            for item in try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                try? manager.removeItem(at: item)
+            }
         }
     }
 
     func diskUsage() -> Int {
-        guard let enumerator = manager.enumerator(at: jobsDirectory,
-                                                  includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
         var total = 0
-        for case let url as URL in enumerator {
-            total += (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        for folder in [jobsDirectory, cachesDirectory] {
+            guard let enumerator = manager.enumerator(at: folder,
+                                                      includingPropertiesForKeys: [.fileSizeKey]) else { continue }
+            for case let url as URL in enumerator {
+                total += (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            }
         }
         return total
     }

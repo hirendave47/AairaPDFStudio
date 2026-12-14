@@ -5,18 +5,23 @@ limits you should know before relying on it.
 
 ## AI planning
 
-- Plan quality depends on the selected local model and its context window. Small
-  models may choose the wrong page or pick `contains` matching too broadly; the
-  plan review step exists for this reason.
+- Plan quality depends on the selected local model and its context window. The
+  prompt builder scales excerpts to the configured context window and
+  prioritizes pages matching query terms or explicit page mentions, but very
+  long PDFs will still be sampled; the plan review step exists for this reason.
 - Reasoning models can spend the entire token budget “thinking”. The client
-  disables thinking via `chat_template_kwargs.enable_thinking=false` and falls
-  back to the last JSON object in `reasoning_content`, but a model that ignores
-  both controls may still return unusable output.
+  disables thinking via `chat_template_kwargs.enable_thinking=false` (retrying
+  without that field when a server rejects it) and falls back to the last JSON
+  object in `reasoning_content`, but a model that ignores both controls may
+  still return unusable output.
 - The model never computes money. If a document needs recalculated totals, the
   app computes them with `calculations.py`; values that cannot be extracted are
   reported rather than guessed.
-- Instructions are matched against extracted text/OCR. Handwriting and unusual
-  fonts may be misread; low confidence is surfaced, not hidden.
+- Instructions are matched against extracted text/OCR, with optional local
+  vision-model fallback for up to 2 scanned pages whose OCR confidence is below
+  `0.55` (falling back to the text model if the endpoint reports vision is
+  unsupported). Handwriting and unusual fonts may still be misread; low
+  confidence is surfaced, not hidden.
 
 ## PDF editing
 
@@ -24,39 +29,54 @@ limits you should know before relying on it.
   Text converted to outlines, unusual encodings, or text inside form XObjects may
   not be found. Editing re-flows nothing: replacement text is drawn at the same
   position and may not match the original font metrics exactly.
-- **Scanned PDFs**: edits are pixel redactions in white. On coloured or textured
-  backgrounds a white rectangle may be visible; the plan warns about this.
-  Genuine redaction removes pixels permanently, so it cannot be undone in the
-  output.
-- Whole-page re-rendering is never used for edits; however, pixel redaction does
-  re-encode the *affected* images, so their compression changes (lossless
-  processing elsewhere is preserved).
-- Adding a searchable OCR layer requires OCRmyPDF; without it the operation
-  reports a warning and is skipped.
-- Font embedding is preserved, but newly inserted text uses the standard Helvetica
-  base font unless the original span can be matched.
+- **Scanned PDFs**: edits and `redact_region` use pixel redactions in white (or
+  the configured fill color). On coloured or textured backgrounds a solid
+  rectangle may be visible; the plan warns about this. Genuine redaction removes
+  pixels permanently, so it cannot be undone in the exported output.
+- **Compression modes**: `lossless` avoids image re-encoding (`rewrite_images`
+  is skipped) and therefore achieves smaller reductions on image-heavy scans;
+  `balanced` re-encodes raster images as JPEG using the configured image quality
+  (and optional Ghostscript processing cleans up temporary files after execution).
+- **OCR preprocessing**: CoreImage preprocessing (grayscale, contrast, denoise)
+  is applied natively during Apple Vision OCR and Tesseract rendering. Deskew
+  and advanced Python-side preprocessing require the optional packages listed in
+  `Resources/Python/requirements-optional.txt` (`opencv-python-headless`,
+  `pytesseract`).
+- **Form filling**: `fill_form` keeps fields editable by default; pass
+  `flatten: true` only when you intentionally want static flattened appearance
+  streams.
+- Adding a searchable OCR layer (`add_searchable_text`) requires OCRmyPDF;
+  without it the operation reports a warning and is skipped.
+- Font embedding is preserved, and newly inserted text maps bold/italic styles
+  to standard Base-14 font variants (Helvetica, Times, Courier) rather than
+  synthesizing or subsetting arbitrary embedded typefaces.
 
 ## Verification
 
-- Structural checks use QPDF and Poppler; if either is missing the check is a
-  warning, not a pass.
-- Visual comparison compares rasterised pages at 100 dpi. Anti-aliasing and JPEG
-  re-encoding can produce small differences on untouched pages; the report shows
-  regions and percentages so you can judge them.
-- Exported documents are verified for structure, page count, absent/present text,
-  rotation and rendering. They are **not** a guarantee of legal or accounting
-  correctness.
+- Structural checks use QPDF and Poppler (`pdfinfo`, `pdffonts`); if a tool is
+  missing the corresponding check is reported as a warning rather than a pass.
+- Visual comparison rasterises pages under a megapixel ceiling (so oversized
+  pages scale DPI down proportionally) and generates connected diff regions (up
+  to 32 per page) plus crimson overlay PNGs. Anti-aliasing and JPEG re-encoding
+  can produce minor differences on untouched pages.
+- Structural similarity (SSIM) scores are optional and populated only when
+  `scikit-image` is installed in the Python environment (`ssim_available`).
+- Exported documents are blocked when verification fails, covering structure,
+  page count and sizes, absent/present text, cumulative rotations, unchanged-page
+  text hashes, calculation reconciliations, font readability, and rendering.
+  They are **not** a guarantee of legal or accounting correctness.
 
 ## Signatures and official documents
 
-- Cryptographic signatures are detected and the app warns before any operation
-  that would invalidate them. Existing signatures and stamps are never copied to
-  modified output.
+- Cryptographic signatures are detected and require explicit confirmation in the
+  app before any mutating operation runs. Existing signatures and stamps are
+  never copied to modified output, and validation flags mutations made to
+  originally signed files.
 - The app does not provide fresh digital signatures. Materially changed official
   documents should be re-authorised through the proper process; the tool produces
   transparent drafts, not signed originals.
-- Encrypted or permission-restricted PDFs are rejected; the app does not bypass
-  encryption.
+- Encrypted or permission-restricted PDFs without modification rights are
+  refused for mutating operations; the app does not bypass encryption.
 
 ## Platform
 
@@ -64,9 +84,16 @@ limits you should know before relying on it.
 - The app is ad-hoc signed for local use. Distribution requires Developer ID
   signing, notarisation and a hardened-runtime review.
 - Homebrew tools are probed in `/opt/homebrew/bin`, `/usr/local/bin` and system
-  paths; custom install locations are not searched.
-- The Python engine is a short-lived process per command. Very large documents
-  mean repeated startup cost; a resident worker is a possible future optimisation.
+  paths; custom install locations are not searched (a custom Python virtual
+  environment folder can be configured in **Settings**).
+- Default environment and workspace data live under
+  `~/Library/Application Support/AairaPDFStudio`, with automatic read fallback
+  to the legacy `~/Library/Application Support/AIPDFEditor/python-env` virtual
+  environment when present.
+- The Python engine is a short-lived process per command, mitigated by SHA-256
+  on-disk caching for inspection and OCR. Very large documents still incur
+  process startup overhead during execution; a resident worker is a possible
+  future optimisation.
 - PyMuPDF is AGPL-3.0 or commercial. Distributing this app as closed source
   requires a commercial licence.
 

@@ -6,6 +6,7 @@ struct OperationReviewView: View {
     let validation: ValidationReport?
     let rawResponse: String
 
+    @EnvironmentObject private var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var tab = 0
 
@@ -30,6 +31,7 @@ struct OperationReviewView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .padding(10)
+            .accessibilityLabel("Plan review tabs")
 
             if tab == 0 {
                 operationsList
@@ -53,14 +55,16 @@ struct OperationReviewView: View {
             VStack(alignment: .leading, spacing: 10) {
                 if !issues.isEmpty {
                     ForEach(issues) { issue in
-                        InfoBanner(text: issue.message,
-                                   color: issue.severity == .error ? .red
-                                        : (issue.severity == .warning ? .orange : .blue),
-                                   icon: issue.severity == .error ? "xmark.octagon"
-                                        : (issue.severity == .warning ? "exclamationmark.triangle" : "info.circle"))
+                        InfoBanner(
+                            text: issue.message,
+                            color: issue.severity == .error ? .red
+                                : (issue.severity == .warning ? .orange : .blue),
+                            icon: issue.severity == .error ? "xmark.octagon"
+                                : (issue.severity == .warning ? "exclamationmark.triangle" : "info.circle")
+                        )
                     }
                 }
-                if plan.warnings.isEmpty == false {
+                if !plan.warnings.isEmpty {
                     ForEach(plan.warnings, id: \.self) { warning in
                         InfoBanner(text: warning)
                     }
@@ -85,9 +89,8 @@ struct OperationReviewView: View {
                         if let rationale = operation.rationale {
                             Text(rationale).font(.caption2).foregroundStyle(.secondary)
                         }
-                        let pages = ModificationPlanValidator.targetPages(operation,
-                                                                         pageCount: pageCount)
-                        Text("Affected pages: \(pages.map(String.init).joined(separator: ", "))")
+                        let pages = ModificationPlanValidator.targetPages(operation, pageCount: pageCount)
+                        Text("Affected pages: \(pages.isEmpty ? "none" : pages.map(String.init).joined(separator: ", "))")
                             .font(.caption2).foregroundStyle(.tertiary)
                     }
                     .padding(10)
@@ -100,11 +103,7 @@ struct OperationReviewView: View {
     }
 
     private var pageCount: Int {
-        operationMaxPage ?? 1
-    }
-
-    private var operationMaxPage: Int? {
-        plan.operations.compactMap(\.page).max()
+        state.documentInfo?.pageCount ?? plan.operations.compactMap(\.page).max() ?? 1
     }
 
     @ViewBuilder
@@ -112,10 +111,17 @@ struct OperationReviewView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 if let validation {
-                    HStack {
-                        Badge(text: validation.status.capitalized,
-                              color: validation.status == "passed" ? .green : .orange)
-                        Text("\(validation.checks.count) checks").font(.caption)
+                    let badgeColor: Color = validation.failed ? .red
+                        : (validation.warnings.isEmpty ? .green : .orange)
+                    HStack(spacing: 8) {
+                        Badge(text: validation.status.capitalized, color: badgeColor)
+                        Text("\(validation.passes.count) passed · \(validation.warnings.count) warning(s) · \(validation.failures.count) failed")
+                            .font(.caption)
+                        if let ms = validation.durationMS {
+                            Text(String(format: "(%.0f ms)", ms))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
                         if let sha = validation.sha256 {
                             Text(String(sha.prefix(20)) + "…")
@@ -131,7 +137,9 @@ struct OperationReviewView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(check.name).font(.caption.weight(.semibold))
                                 if !check.detail.isEmpty {
-                                    Text(check.detail).font(.caption2).foregroundStyle(.secondary)
+                                    Text(check.detail)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                         .textSelection(.enabled)
                                 }
                             }

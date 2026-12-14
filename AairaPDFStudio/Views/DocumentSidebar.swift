@@ -9,6 +9,9 @@ struct DocumentSidebar: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header
+                if state.openDocuments.count > 1 {
+                    openDocumentsSection
+                }
                 if state.isInspecting {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -25,8 +28,20 @@ struct DocumentSidebar: View {
                         }
                     }
                     pagesSection(info)
+                    if !state.appliedPlans.isEmpty {
+                        historySection
+                    }
                     if showMetadata { metadataSection(info) }
                 } else {
+                    if let failed = state.lastFailedURL {
+                        VStack(alignment: .leading, spacing: 6) {
+                            InfoBanner(text: "Could not inspect \(failed.lastPathComponent).", color: .red)
+                            Button("Retry inspection") {
+                                state.startReinspect()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
                     tips
                 }
                 recentSection
@@ -35,9 +50,13 @@ struct DocumentSidebar: View {
             .padding(14)
         }
         .background(.thinMaterial)
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.pdf]) { result in
-            if case .success(let url) = result {
-                state.importDocument(url: url)
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result, let first = urls.first {
+                for url in urls {
+                    let std = url.standardizedFileURL
+                    if !state.openDocuments.contains(std) { state.openDocuments.append(std) }
+                }
+                state.importDocument(url: first)
             }
         }
     }
@@ -63,6 +82,16 @@ struct DocumentSidebar: View {
                 }
                 .controlSize(.regular)
                 .disabled(state.isInspecting)
+                .accessibilityLabel("Open PDF files")
+
+                Button {
+                    state.mergeWithFiles()
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .disabled(state.documentURL == nil || state.isBusy)
+                .help("Merge PDFs into this document…")
+                .accessibilityLabel("Merge PDFs")
 
                 Button {
                     showMetadata.toggle()
@@ -70,7 +99,54 @@ struct DocumentSidebar: View {
                     Image(systemName: "info.circle")
                 }
                 .disabled(state.documentInfo == nil)
-                .help("Document metadata")
+                .help("Toggle document metadata")
+                .accessibilityLabel("Toggle document metadata")
+            }
+        }
+    }
+
+    private var openDocumentsSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            SectionHeader("Open documents", systemImage: "doc.on.doc.fill") {
+                Text("\(state.openDocuments.count)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(state.openDocuments, id: \.self) { url in
+                let isActive = url.standardizedFileURL == state.documentURL?.standardizedFileURL
+                HStack(spacing: 6) {
+                    Button {
+                        state.switchDocument(to: url)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: isActive ? "doc.fill" : "doc")
+                                .font(.caption2)
+                                .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                            Text(url.lastPathComponent)
+                                .font(.caption.weight(isActive ? .semibold : .regular))
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        state.closeDocument(url)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Close \(url.lastPathComponent)")
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(
+                    isActive ? Color.accentColor.opacity(0.12) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5)
+                )
             }
         }
     }
@@ -84,7 +160,7 @@ struct DocumentSidebar: View {
                 Badge(text: info.classificationLabel,
                       color: info.documentClassification == "scanned" ? .orange : .blue)
                 Badge(text: "\(info.pageCount) pages", color: .secondary)
-                if info.signatures.hasSignatureFields {
+                if info.signatures.hasSignatureFields || info.signatures.signed {
                     Badge(text: "Signed", color: .purple)
                 }
                 if info.encrypted {
@@ -92,15 +168,23 @@ struct DocumentSidebar: View {
                 }
             }
             KeyValueRow(key: "Size", value: info.fileSizeLabel)
+            if let version = info.pdfVersion, !version.isEmpty {
+                let cleanVersion = version
+                    .replacingOccurrences(of: "PDF ", with: "", options: [.anchored, .caseInsensitive])
+                    .replacingOccurrences(of: "v", with: "", options: [.anchored, .caseInsensitive])
+                KeyValueRow(key: "PDF", value: cleanVersion)
+            }
             KeyValueRow(key: "SHA-256", value: String(info.sha256.prefix(18)) + "…")
             if !info.hasTextLayer {
                 Text("No embedded text layer · OCR required")
                     .font(.caption2).foregroundStyle(.orange)
             }
             if let first = info.pages.first {
-                KeyValueRow(key: "Page size",
-                            value: String(format: "%.0f × %.0f pt%@", first.width, first.height,
-                                          info.pageSizeMixed ? " (mixed)" : ""))
+                KeyValueRow(
+                    key: "Page size",
+                    value: String(format: "%.0f × %.0f pt%@", first.width, first.height,
+                                  info.pageSizeMixed ? " (mixed)" : "")
+                )
             }
         }
         .padding(10)
@@ -114,13 +198,14 @@ struct DocumentSidebar: View {
                 HStack(spacing: 4) {
                     if state.documentInfo?.needsOCR == true {
                         Button {
-                            Task { await state.runOCR() }
+                            state.startOCR()
                         } label: {
                             Image(systemName: "text.viewfinder")
                         }
                         .buttonStyle(.borderless)
                         .help("Run OCR on scanned pages")
-                        .disabled(state.isRunningOCR)
+                        .accessibilityLabel("Run OCR on scanned pages")
+                        .disabled(state.isBusy)
                     }
                     Text("\(info.pageCount)").font(.caption2).foregroundStyle(.secondary)
                 }
@@ -131,13 +216,36 @@ struct DocumentSidebar: View {
                         Button {
                             state.currentPage = page.number
                         } label: {
-                            PageThumbnail(document: document, pageNumber: page.number,
-                                          width: 62,
-                                          isSelected: state.currentPage == page.number)
+                            PageThumbnail(
+                                document: document,
+                                pageNumber: page.number,
+                                width: 62,
+                                isSelected: state.currentPage == page.number
+                            )
                         }
                         .buttonStyle(.plain)
-                        .help("Page \(page.number) · \(page.classificationLabel)")
+                        .help("Page \(page.number) · \(page.classificationLabel) · \(page.orientationLabel)")
                     }
+                }
+            }
+        }
+    }
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            SectionHeader("Edit steps", systemImage: "arrow.uturn.backward.circle") {
+                Text("\(state.appliedPlans.count)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(state.appliedPlans.enumerated()), id: \.offset) { index, step in
+                HStack(alignment: .top, spacing: 6) {
+                    Text("\(index + 1).")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text(step.summary)
+                        .font(.caption2)
+                        .lineLimit(2)
                 }
             }
         }
@@ -246,9 +354,16 @@ struct DocumentSidebar: View {
             case .unknown:
                 Text("oMLX not checked yet").font(.caption2).foregroundStyle(.secondary)
             }
+            if state.memoryUsageMB > 0 {
+                Text(String(format: "App memory: %.0f MB", state.memoryUsageMB))
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
             if !state.dependencies.missingRequired.isEmpty {
-                InfoBanner(text: "\(state.dependencies.missingRequired.count) required dependency item(s) missing. Open Settings → Dependencies.",
-                           color: .orange)
+                InfoBanner(
+                    text: "\(state.dependencies.missingRequired.count) required dependency item(s) need attention. Open Settings → Dependencies.",
+                    color: .orange
+                )
             }
         }
     }

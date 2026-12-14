@@ -2,14 +2,20 @@ import Foundation
 
 enum ModificationPlanValidator {
     private static let pageOperations: Set<String> = [
-        "remove_text", "replace_text", "add_text", "add_page_numbers", "add_watermark",
-        "add_header_footer", "add_annotation", "rotate_pages", "delete_pages",
-        "extract_pages", "crop_pages"
+        "remove_text", "redact_region", "replace_text", "add_text", "add_page_numbers",
+        "add_watermark", "add_header_footer", "add_annotation", "rotate_pages",
+        "delete_pages", "extract_pages", "crop_pages"
+    ]
+
+    private static let allowedCompressionLevels: Set<String> = [
+        "lossless", "balanced", "screen", "ebook", "printer", "prepress"
     ]
 
     static func validate(_ plan: ModificationPlan,
                          document: PDFDocumentInfo,
-                         ocrAvailable: Bool) -> [PlanIssue] {
+                         ocrAvailable: Bool,
+                         ocr: [Int: OCRPageResult] = [:],
+                         allowUserPaths: Bool = false) -> [PlanIssue] {
         var issues: [PlanIssue] = []
 
         if plan.operations.isEmpty {
@@ -20,6 +26,8 @@ enum ModificationPlanValidator {
         }
 
         var seenIDs = Set<String>()
+        var hasMutating = false
+
         for operation in plan.operations {
             let id = operation.id
             if seenIDs.contains(id) {
@@ -27,115 +35,291 @@ enum ModificationPlanValidator {
             }
             seenIDs.insert(id)
 
+            if !operation.unknownKeys.isEmpty {
+                let joined = operation.unknownKeys.joined(separator: ", ")
+                issues.append(.init(
+                    severity: .error,
+                    message: "Operation “\(operation.type)” contains unsupported parameter(s): \(joined).",
+                    operationID: id
+                ))
+            }
+
             guard let definition = OperationCatalog.definition(for: operation.type) else {
-                issues.append(.init(severity: .error,
-                                    message: "Unsupported operation type “\(operation.type)”. No code is executed for unknown operations.",
-                                    operationID: id))
+                issues.append(.init(
+                    severity: .error,
+                    message: "Unsupported operation type “\(operation.type)”. No code is executed for unknown operations.",
+                    operationID: id
+                ))
                 continue
             }
 
-            issues.append(contentsOf: validateParameters(operation, definition: definition,
-                                                         document: document))
-            issues.append(contentsOf: validateSemantics(operation, definition: definition,
+            if definition.mutating {
+                hasMutating = true
+            }
+
+            if let allowed = OperationCatalog.allowedFields(for: operation.type) {
+                let disallowed = operation.disallowedEncodedFields(allowed: allowed)
+                    .filter { $0 != "output" && $0 != "files" }
+                if !disallowed.isEmpty {
+                    let joined = disallowed.joined(separator: ", ")
+                    let permitted = allowed
+                        .subtracting(["output", "files"])
+                        .sorted()
+                        .joined(separator: ", ")
+                    issues.append(.init(
+                        severity: .error,
+                        message: "Operation “\(operation.type)” contains unsupported parameter(s): \(joined). Allowed: \(permitted).",
+                        operationID: id
+                    ))
+                }
+            }
+
+            issues.append(contentsOf: validateParameters(operation,
+                                                         definition: definition,
+                                                         document: document,
+                                                         allowUserPaths: allowUserPaths))
+            issues.append(contentsOf: validateSemantics(operation,
+                                                        definition: definition,
                                                         document: document,
-                                                        ocrAvailable: ocrAvailable))
+                                                        ocrAvailable: ocrAvailable,
+                                                        ocr: ocr))
         }
 
-        if plan.operations.contains(where: { $0.type == "remove_text" || $0.type == "delete_pages" }) {
-            issues.append(.init(severity: .info,
-                                message: "The plan includes destructive edits. Review each targeted page before applying.",
-                                operationID: nil))
+        if hasMutating && document.modificationRestricted {
+            issues.append(.init(
+                severity: .error,
+                message: "This PDF restricts modifications through encryption permissions. Aaira PDF Studio does not bypass PDF restrictions.",
+                operationID: nil
+            ))
         }
-        if document.signatures.signed {
-            issues.append(.init(severity: .warning,
-                                message: "This document is digitally signed. Applying changes will invalidate the existing signature and a fresh authorisation will be required.",
-                                operationID: nil))
+
+        if plan.operations.contains(where: { $0.type == "remove_text" || $0.type == "redact_region" || $0.type == "delete_pages" }) {
+            issues.append(.init(
+                severity: .info,
+                message: "The plan includes destructive edits. Review each targeted page before applying.",
+                operationID: nil
+            ))
+        }
+        if document.signatures.signed && hasMutating {
+            issues.append(.init(
+                severity: .warning,
+                message: "This document is digitally signed. Applying changes will invalidate the existing signature and a fresh authorisation will be required.",
+                operationID: nil
+            ))
         }
         return issues
     }
 
     private static func validateParameters(_ operation: PlanOperation,
                                            definition: OperationDefinition,
-                                           document: PDFDocumentInfo) -> [PlanIssue] {
+                                           document: PDFDocumentInfo,
+                                           allowUserPaths: Bool) -> [PlanIssue] {
         var issues: [PlanIssue] = []
         let id = operation.id
 
         for parameter in definition.parameters where parameter.required {
             if !hasValue(parameter.name, operation: operation) {
-                issues.append(.init(severity: .error,
-                                    message: "Operation “\(definition.title)” is missing required parameter “\(parameter.name)”.",
-                                    operationID: id))
+                issues.append(.init(
+                    severity: .error,
+                    message: "Operation “\(definition.title)” is missing required parameter “\(parameter.name)”.",
+                    operationID: id
+                ))
             }
         }
 
         if pageOperations.contains(operation.type), operation.page == nil, operation.pages == nil {
-            issues.append(.init(severity: .error,
-                                message: "Operation “\(definition.title)” must specify a page or pages.",
-                                operationID: id))
+            issues.append(.init(
+                severity: .error,
+                message: "Operation “\(definition.title)” must specify a page or pages.",
+                operationID: id
+            ))
         }
 
-        let pages = targetPages(operation, pageCount: document.pageCount)
-        if pageOperations.contains(operation.type), pages.isEmpty,
+        let resolved = resolvePages(operation, pageCount: document.pageCount)
+        if !resolved.malformed.isEmpty {
+            issues.append(.init(
+                severity: .error,
+                message: "Malformed page selection: \(resolved.malformed.joined(separator: ", ")).",
+                operationID: id
+            ))
+        }
+        if !resolved.outOfRange.isEmpty {
+            issues.append(.init(
+                severity: .error,
+                message: "Page number(s) out of range for this \(document.pageCount)-page document: \(resolved.outOfRange.map(String.init).joined(separator: ", ")).",
+                operationID: id
+            ))
+        }
+        let pages = resolved.valid
+        if pageOperations.contains(operation.type),
+           pages.isEmpty,
+           resolved.malformed.isEmpty,
+           resolved.outOfRange.isEmpty,
            operation.page != nil || operation.pages != nil {
-            issues.append(.init(severity: .error,
-                                message: "The selected page range is outside this \(document.pageCount)-page document.",
-                                operationID: id))
+            issues.append(.init(
+                severity: .error,
+                message: "The selected page range did not match any pages in this \(document.pageCount)-page document.",
+                operationID: id
+            ))
+        }
+
+        if operation.type == "delete_pages",
+           document.pageCount > 0,
+           Set(pages).count >= document.pageCount {
+            issues.append(.init(
+                severity: .error,
+                message: "Cannot delete every page of the document; at least one page must remain.",
+                operationID: id
+            ))
         }
 
         if let angle = operation.angle, angle % 90 != 0 {
-            issues.append(.init(severity: .error,
-                                message: "Rotation must be a multiple of 90 degrees (received \(angle)).",
-                                operationID: id))
+            issues.append(.init(
+                severity: .error,
+                message: "Rotation must be a multiple of 90 degrees (received \(angle)).",
+                operationID: id
+            ))
+        }
+
+        if let opacity = operation.opacity, (opacity < 0 || opacity > 1) {
+            issues.append(.init(
+                severity: .error,
+                message: "Opacity must be between 0 and 1 (received \(opacity)).",
+                operationID: id
+            ))
         }
 
         if let bbox = operation.bbox {
-            if bbox.count != 4 {
-                issues.append(.init(severity: .error, message: "Bounding boxes need four coordinates.", operationID: id))
-            } else if bbox[2] <= bbox[0] || bbox[3] <= bbox[1] {
-                issues.append(.init(severity: .error, message: "Bounding box has no area: \(bbox).", operationID: id))
-            } else if let page = document.pages.first(where: { $0.number == pages.first }) {
-                let tolerance = 2.0
-                if bbox[0] < -tolerance || bbox[1] < -tolerance
-                    || bbox[2] > page.width + tolerance || bbox[3] > page.height + tolerance {
-                    issues.append(.init(severity: .warning,
-                                        message: "Bounding box extends beyond the page (\(Int(page.width))×\(Int(page.height)) pt).",
-                                        operationID: id))
-                }
+            issues.append(contentsOf: validateRect(bbox, label: "Bounding box", pages: pages, document: document, operationID: id))
+        }
+
+        if let box = operation.box {
+            issues.append(contentsOf: validateRect(box, label: "Crop box", pages: pages, document: document, operationID: id))
+        }
+
+        if operation.type == "crop_pages", let margin = operation.margin {
+            if margin < 0 {
+                issues.append(.init(severity: .error, message: "Crop margin must be zero or positive.", operationID: id))
+            } else if let firstPage = document.pages.first(where: { $0.number == pages.first }),
+                      margin * 2 >= min(firstPage.width, firstPage.height) {
+                issues.append(.init(
+                    severity: .error,
+                    message: "Crop margin (\(Int(margin)) pt) is too large for page \(firstPage.number) (\(Int(firstPage.width))×\(Int(firstPage.height)) pt).",
+                    operationID: id
+                ))
             }
         }
 
         if let order = operation.order {
             let expected = Set(1...max(1, document.pageCount))
             if Set(order) != expected || order.count != document.pageCount {
-                issues.append(.init(severity: .error,
-                                    message: "Reordering must list each of the \(document.pageCount) pages exactly once.",
-                                    operationID: id))
+                issues.append(.init(
+                    severity: .error,
+                    message: "Reordering must list each of the \(document.pageCount) pages exactly once.",
+                    operationID: id
+                ))
             }
         }
 
-        if let match = operation.match, !["exact", "contains", "regex"].contains(match) {
-            issues.append(.init(severity: .warning,
-                                message: "Unknown match mode “\(match)”; the engine will use exact matching.",
-                                operationID: id))
+        if let match = operation.match {
+            if !["exact", "contains", "regex"].contains(match) {
+                issues.append(.init(
+                    severity: .error,
+                    message: "Unsupported match mode “\(match)”. Expected exact, contains, or regex.",
+                    operationID: id
+                ))
+            } else if match == "regex", let pattern = operation.targetText, !pattern.isEmpty {
+                if (try? NSRegularExpression(pattern: pattern)) == nil {
+                    issues.append(.init(
+                        severity: .error,
+                        message: "Invalid regular expression in target_text: “\(pattern)”.",
+                        operationID: id
+                    ))
+                }
+            }
+        }
+
+        if operation.type == "split_document", let every = operation.every, every < 1 {
+            issues.append(.init(severity: .error, message: "split_document “every” must be at least 1.", operationID: id))
+        }
+
+        if operation.type == "compress" {
+            if let level = operation.level?.lowercased(), !allowedCompressionLevels.contains(level) {
+                issues.append(.init(
+                    severity: .error,
+                    message: "Unsupported compression level “\(level)”.",
+                    operationID: id
+                ))
+            }
+            if let quality = operation.imageQuality, !(10...100).contains(quality) {
+                issues.append(.init(
+                    severity: .error,
+                    message: "image_quality must be between 10 and 100 (received \(quality)).",
+                    operationID: id
+                ))
+            }
+        }
+
+        if operation.type == "convert_amount_to_words",
+           let system = operation.system?.lowercased(),
+           !["indian", "international"].contains(system) {
+            issues.append(.init(
+                severity: .error,
+                message: "Unsupported numbering system “\(system)”. Expected indian or international.",
+                operationID: id
+            ))
         }
 
         if let output = operation.output, !output.isEmpty {
-            issues.append(.init(severity: .error,
-                                message: "Plans may not choose filesystem paths. The app assigns outputs inside its private workspace.",
-                                operationID: id))
+            issues.append(.init(
+                severity: .error,
+                message: "Plans may not choose filesystem paths. The app assigns outputs inside its private workspace.",
+                operationID: id
+            ))
         }
-        if let files = operation.files, !files.isEmpty {
-            issues.append(.init(severity: .error,
-                                message: "Merging external files is not permitted from an AI plan; use the import controls.",
-                                operationID: id))
+
+        if !allowUserPaths {
+            if operation.type == "merge_documents" || !(operation.files ?? []).isEmpty {
+                issues.append(.init(
+                    severity: .error,
+                    message: "Merging external files is not permitted from an AI plan; use the Merge PDFs control instead.",
+                    operationID: id
+                ))
+            }
         }
         return issues
+    }
+
+    private static func validateRect(_ rect: [Double],
+                                     label: String,
+                                     pages: [Int],
+                                     document: PDFDocumentInfo,
+                                     operationID: String) -> [PlanIssue] {
+        guard rect.count == 4 else {
+            return [.init(severity: .error, message: "\(label) needs four coordinates [x0, y0, x1, y1].", operationID: operationID)]
+        }
+        guard rect[2] > rect[0] && rect[3] > rect[1] else {
+            return [.init(severity: .error, message: "\(label) has no area: \(rect).", operationID: operationID)]
+        }
+        if let page = document.pages.first(where: { $0.number == pages.first }) {
+            let tolerance = 2.0
+            if rect[0] < -tolerance || rect[1] < -tolerance
+                || rect[2] > page.width + tolerance || rect[3] > page.height + tolerance {
+                return [.init(
+                    severity: .warning,
+                    message: "\(label) extends beyond page \(page.number) (\(Int(page.width))×\(Int(page.height)) pt).",
+                    operationID: operationID
+                )]
+            }
+        }
+        return []
     }
 
     private static func validateSemantics(_ operation: PlanOperation,
                                           definition: OperationDefinition,
                                           document: PDFDocumentInfo,
-                                          ocrAvailable: Bool) -> [PlanIssue] {
+                                          ocrAvailable: Bool,
+                                          ocr: [Int: OCRPageResult]) -> [PlanIssue] {
         var issues: [PlanIssue] = []
         let id = operation.id
         let pages = targetPages(operation, pageCount: document.pageCount)
@@ -143,22 +327,50 @@ enum ModificationPlanValidator {
         if definition.requiresTextLayer {
             let scannedPages = document.pages.filter { pages.contains($0.number) && $0.classification == "scanned" }
             if !scannedPages.isEmpty {
-                issues.append(.init(severity: .error,
-                                    message: "“\(definition.title)” needs a text layer; pages \(scannedPages.map(\.number)) are scanned images. Use remove_text plus add_text instead.",
-                                    operationID: id))
+                issues.append(.init(
+                    severity: .error,
+                    message: "“\(definition.title)” needs a text layer; pages \(scannedPages.map(\.number)) are scanned images. Use remove_text plus add_text instead.",
+                    operationID: id
+                ))
             }
+        }
+
+        // Flag low-confidence OCR on targeted scanned pages before applying edits.
+        let lowConfidencePages = pages.filter { number in
+            guard let pageInfo = document.pages.first(where: { $0.number == number }),
+                  !pageInfo.hasText,
+                  let result = ocr[number] else { return false }
+            return result.isLowConfidence
+        }
+        if definition.mutating && !lowConfidencePages.isEmpty {
+            let list = lowConfidencePages.map(String.init).joined(separator: ", ")
+            issues.append(.init(
+                severity: .warning,
+                message: "OCR confidence is low on scanned page(s) \(list). Verify the targeted regions carefully before applying.",
+                operationID: id
+            ))
         }
 
         if operation.type == "remove_text" {
             let target = operation.targetText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if target.count < 2 {
                 issues.append(.init(severity: .error, message: "The text to remove is empty or too short.", operationID: id))
+            } else {
+                issues.append(contentsOf: checkTextMatches(target: target,
+                                                           matchMode: operation.match ?? "exact",
+                                                           pages: pages,
+                                                           document: document,
+                                                           ocr: ocr,
+                                                           isAllPages: operation.pages == .string("all"),
+                                                           operationID: id))
             }
             let missing = document.pages.filter { pages.contains($0.number) && !$0.hasText }
             if !missing.isEmpty && !ocrAvailable {
-                issues.append(.init(severity: .warning,
-                                    message: "Pages \(missing.map(\.number)) have no text layer and Tesseract/Apple Vision is unavailable; the text cannot be located.",
-                                    operationID: id))
+                issues.append(.init(
+                    severity: .warning,
+                    message: "Pages \(missing.map(\.number)) have no text layer and OCR is unavailable; the text may not be located.",
+                    operationID: id
+                ))
             }
         }
 
@@ -166,33 +378,112 @@ enum ModificationPlanValidator {
             if (operation.replacementText ?? "").isEmpty {
                 issues.append(.init(severity: .warning, message: "Replacement text is empty; use remove_text instead.", operationID: id))
             }
+            let target = operation.targetText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !target.isEmpty {
+                issues.append(contentsOf: checkTextMatches(target: target,
+                                                           matchMode: operation.match ?? "exact",
+                                                           pages: pages,
+                                                           document: document,
+                                                           ocr: ocr,
+                                                           isAllPages: operation.pages == .string("all"),
+                                                           operationID: id))
+            }
             if document.signatures.signed {
-                issues.append(.init(severity: .warning,
-                                    message: "Replacing values in a signed document requires a clearly marked revision and fresh authorisation.",
-                                    operationID: id))
+                issues.append(.init(
+                    severity: .warning,
+                    message: "Replacing values in a signed document requires a clearly marked revision and fresh authorisation.",
+                    operationID: id
+                ))
             }
         }
 
         if operation.type == "fill_form" && document.formFields.isEmpty {
-            issues.append(.init(severity: .warning,
-                                message: "This document has no editable form fields, so fill_form will not change anything.",
-                                operationID: id))
+            issues.append(.init(
+                severity: .warning,
+                message: "This document has no editable form fields, so fill_form will not change anything.",
+                operationID: id
+            ))
         }
 
         if operation.type == "recalculate_totals" && operation.calculation == nil {
-            issues.append(.init(severity: .error,
-                                message: "recalculate_totals requires a “calculation” object with line items.",
-                                operationID: id))
+            issues.append(.init(
+                severity: .error,
+                message: "recalculate_totals requires a “calculation” object with line items.",
+                operationID: id
+            ))
         }
 
-        if operation.type == "add_watermark" || operation.type == "remove_text" {
-            if document.signatures.signed {
-                issues.append(.init(severity: .warning,
-                                    message: "Changing visible content on a signed record requires a transparent correction note.",
-                                    operationID: id))
-            }
+        if (operation.type == "add_watermark" || operation.type == "remove_text" || operation.type == "redact_region"),
+           document.signatures.signed {
+            issues.append(.init(
+                severity: .warning,
+                message: "Changing visible content on a signed record requires a transparent correction note.",
+                operationID: id
+            ))
         }
         return issues
+    }
+
+    private static func checkTextMatches(target: String,
+                                         matchMode: String,
+                                         pages: [Int],
+                                         document: PDFDocumentInfo,
+                                         ocr: [Int: OCRPageResult],
+                                         isAllPages: Bool,
+                                         operationID: String) -> [PlanIssue] {
+        guard !pages.isEmpty else { return [] }
+        var inspectedCount = 0
+        var totalHits = 0
+        var matchedPages: [Int] = []
+
+        for pageNumber in pages {
+            let native = document.text(forPage: pageNumber)
+            let ocrText = ocr[pageNumber]?.text ?? ""
+            let combined = (native + "\n" + ocrText).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !combined.isEmpty else { continue }
+            inspectedCount += 1
+            let hits = countOccurrences(of: target, in: combined, mode: matchMode)
+            if hits > 0 {
+                totalHits += hits
+                matchedPages.append(pageNumber)
+            }
+        }
+
+        // Only warn about zero matches when every targeted page actually had extracted/OCR text available.
+        if inspectedCount == pages.count && totalHits == 0 {
+            return [.init(
+                severity: .warning,
+                message: "Target text “\(target)” was not found in the inspected text or OCR for the selected page(s).",
+                operationID: operationID
+            )]
+        }
+        if totalHits > 1 && !isAllPages {
+            let pageList = matchedPages.map(String.init).joined(separator: ", ")
+            return [.init(
+                severity: .warning,
+                message: "Target text “\(target)” matched \(totalHits) occurrences (page(s) \(pageList)). Confirm all occurrences should be edited.",
+                operationID: operationID
+            )]
+        }
+        return []
+    }
+
+    private static func countOccurrences(of target: String, in text: String, mode: String) -> Int {
+        if mode == "regex" {
+            guard let regex = try? NSRegularExpression(pattern: target, options: [.caseInsensitive]) else { return 0 }
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            return regex.numberOfMatches(in: text, range: range)
+        }
+        let haystack = text.lowercased()
+        let needle = target.lowercased()
+        guard !needle.isEmpty else { return 0 }
+        var count = 0
+        var searchStart = haystack.startIndex
+        while let found = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            count += 1
+            searchStart = found.upperBound
+        }
+        return count
     }
 
     private static func hasValue(_ name: String, operation: PlanOperation) -> Bool {
@@ -202,20 +493,30 @@ enum ModificationPlanValidator {
         case "target_text": return !(operation.targetText ?? "").isEmpty
         case "replacement_text": return operation.replacementText != nil
         case "text": return !(operation.text ?? "").isEmpty
+        case "bbox": return operation.bbox?.count == 4
         case "angle": return operation.angle != nil
         case "order": return !(operation.order ?? []).isEmpty
         case "fields": return !(operation.fields ?? [:]).isEmpty
         case "files": return !(operation.files ?? []).isEmpty
         case "calculation": return operation.calculation != nil
+        case "amount": return operation.amount != nil
         default: return true
         }
     }
 
-    static func targetPages(_ operation: PlanOperation, pageCount: Int) -> [Int] {
-        if let pages = operation.pages { return pages.pageNumbers(pageCount: pageCount) }
-        if let page = operation.page {
-            return (1...max(1, pageCount)).contains(page) ? [page] : []
+    static func resolvePages(_ operation: PlanOperation,
+                             pageCount: Int) -> (valid: [Int], outOfRange: [Int], malformed: [String]) {
+        if let pages = operation.pages {
+            return pages.resolve(pageCount: pageCount)
         }
-        return Array(1...max(1, pageCount))
+        if let page = operation.page {
+            return PageSpec.single(page).resolve(pageCount: pageCount)
+        }
+        guard pageCount > 0 else { return ([], [], []) }
+        return (Array(1...pageCount), [], [])
+    }
+
+    static func targetPages(_ operation: PlanOperation, pageCount: Int) -> [Int] {
+        resolvePages(operation, pageCount: pageCount).valid
     }
 }

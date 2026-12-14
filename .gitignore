@@ -1,4 +1,40 @@
-build
-invoice.pdf
-AGENTS.md
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
 
+# Xcode & Swift build artifacts
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.xcuserstate
+xcuserdata/
+project.xcworkspace/xcuserdata/
+.swiftpm/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.venv/
+venv/
+python-env/
+
+# Local scratch documents and test outputs (keep user files intact on disk)
+/invoice.pdf
+*.tmp.pdf
+aaira-diagnostics*.txt
+aaira-report*.json
+.env
+.env.*
+AGENTS.md

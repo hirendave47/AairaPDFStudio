@@ -68,6 +68,50 @@ def scanned_copy(source: Path, destination: Path, dpi: int = 150) -> None:
     temp.unlink(missing_ok=True)
 
 
+def hybrid_document(source_image_pdf: Path, destination: Path) -> None:
+    """One native text page plus one embedded raster scan page."""
+    out = pymupdf.open()
+    p1 = out.new_page(width=595, height=842)
+    p1.insert_text((72, 90), "Hybrid Summary Cover", fontsize=18)
+    p1.insert_text((72, 130), "Page 1 has selectable native text; page 2 is scanned.", fontsize=11)
+    src = pymupdf.open(str(source_image_pdf))
+    out.insert_pdf(src, from_page=0, to_page=0)
+    src.close()
+    out.save(str(destination))
+    out.close()
+
+
+def fillable_form(path: Path) -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 80), "Sample Request Form", fontsize=18)
+    for idx, (label, field_name) in enumerate([("Full Name:", "full_name"), ("Department:", "department")]):
+        y = 130 + idx * 52
+        page.insert_text((72, y + 15), label, fontsize=11)
+        widget = pymupdf.Widget()
+        widget.field_name = field_name
+        widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        widget.rect = pymupdf.Rect(170, y, 450, y + 24)
+        widget.field_value = ""
+        page.add_widget(widget)
+    doc.save(str(path))
+    doc.close()
+
+
+def encrypted_sample(source: Path, destination: Path) -> None:
+    """Owner-restricted PDF with modification disallowed (empty user password)."""
+    doc = pymupdf.open(str(source))
+    perms = int(pymupdf.PDF_PERM_ACCESSIBILITY | pymupdf.PDF_PERM_PRINT)
+    doc.save(
+        str(destination),
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        owner_pw="fixture-owner-lock",
+        user_pw="",
+        permissions=perms,
+    )
+    doc.close()
+
+
 def rotated_mixed(path: Path) -> None:
     doc = pymupdf.open()
     a4 = doc.new_page(width=595, height=842)
@@ -85,6 +129,9 @@ def main() -> int:
     ruled_invoice(TARGET / "sample-invoice.pdf")
     rotated_mixed(TARGET / "sample-mixed-orientation.pdf")
     scanned_copy(TARGET / "sample-invoice.pdf", TARGET / "sample-scanned-invoice.pdf")
+    hybrid_document(TARGET / "sample-scanned-invoice.pdf", TARGET / "sample-hybrid.pdf")
+    fillable_form(TARGET / "sample-form.pdf")
+    encrypted_sample(TARGET / "sample-report.pdf", TARGET / "sample-encrypted.pdf")
     print(f"Wrote fixtures to {TARGET}")
     return 0
 

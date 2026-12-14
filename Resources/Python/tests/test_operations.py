@@ -152,3 +152,94 @@ def test_rejects_out_of_range_page(text_pdf, tmp_path):
     with pytest.raises(EngineError) as error:
         run_operations(tmp_path, text_pdf, [{"type": "delete_pages", "page": 99}])
     assert error.value.code == "invalid_page"
+
+
+def test_redact_region_removes_text_in_bbox(text_pdf, tmp_path):
+    result, output = run_operations(tmp_path, text_pdf, [{
+        "type": "redact_region", "pages": [1], "bbox": [60, 720, 320, 755],
+    }])
+    assert result["operations"][0]["status"] == "ok"
+    assert "UNSIGNED CORRECTED DRAFT" not in page_texts(output)[0]
+    assert "UNSIGNED CORRECTED DRAFT" in page_texts(output)[1]
+
+
+def test_convert_amount_to_words_operation(text_pdf, tmp_path):
+    result, _ = run_operations(tmp_path, text_pdf, [{
+        "type": "convert_amount_to_words", "amount": "49694.92", "currency": "INR",
+    }])
+    details = result["operations"][0]["details"]
+    assert details["formatted"] == "49,694.92"
+    assert details["words"].startswith("Forty-nine thousand")
+
+
+def test_extract_text_writes_json_side_output(text_pdf, tmp_path):
+    import json
+    from pathlib import Path
+
+    result, _ = run_operations(tmp_path, text_pdf, [{
+        "type": "extract_text", "pages": [1, 2],
+    }])
+    assert result["side_outputs"]
+    payload = json.loads(Path(result["side_outputs"][0]).read_text(encoding="utf-8"))
+    assert len(payload["pages"]) == 2
+    assert "Quarterly Technical Report" in payload["pages"][0]["text"]
+
+
+def test_generate_corrected_draft_creates_unsigned_pdf(text_pdf, tmp_path):
+    result, _ = run_operations(tmp_path, text_pdf, [{
+        "type": "generate_corrected_draft",
+        "title": "Invoice Revision",
+        "items": [{"description": "Service", "quantity": 2, "unit_price": "500.00", "tax_rate": 18}],
+        "currency": "INR",
+    }])
+    assert result["side_outputs"]
+    draft = pymupdf.open(result["side_outputs"][0])
+    try:
+        text = draft[0].get_text("text")
+        assert "UNSIGNED CORRECTED REVISION DRAFT" in text
+        assert "Invoice Revision" in text
+    finally:
+        draft.close()
+
+
+def test_fill_form_remains_editable_by_default(tmp_path):
+    form_pdf = tmp_path / "form.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=300)
+    widget = pymupdf.Widget()
+    widget.field_name = "customer_name"
+    widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    widget.rect = pymupdf.Rect(72, 72, 260, 96)
+    page.add_widget(widget)
+    doc.save(str(form_pdf))
+    doc.close()
+
+    result, output = run_operations(tmp_path, form_pdf, [{
+        "type": "fill_form", "fields": {"customer_name": "Acme Corp"},
+    }])
+    assert result["operations"][0]["details"]["flattened"] is False
+    out_doc = pymupdf.open(str(output))
+    try:
+        widgets = list(out_doc[0].widgets() or [])
+        assert len(widgets) == 1
+        assert widgets[0].field_value == "Acme Corp"
+    finally:
+        out_doc.close()
+
+
+def test_compress_lossless_marks_non_lossy(text_pdf, tmp_path):
+    result, output = run_operations(tmp_path, text_pdf, [{
+        "type": "compress", "level": "lossless",
+    }])
+    assert output.is_file()
+    details = result["operations"][0]["details"]
+    assert details["level"] == "lossless"
+    assert details["lossy"] is False
+
+
+def test_merge_documents_blocked_without_allow_user_paths(text_pdf, blank_pdf, tmp_path):
+    with pytest.raises(EngineError) as error:
+        run_operations(tmp_path, text_pdf, [{
+            "type": "merge_documents", "files": [str(blank_pdf)],
+        }])
+    assert error.value.code == "invalid_path"
