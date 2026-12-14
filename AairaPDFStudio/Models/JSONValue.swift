@@ -192,6 +192,23 @@ enum PageSpec: Codable, Equatable, Hashable, Sendable {
         }
     }
 
+    var editableText: String {
+        switch self {
+        case .single(let value): return String(value)
+        case .string(let value): return value
+        case .list(let values): return values.map(String.init).joined(separator: ", ")
+        }
+    }
+
+    static func fromUserInput(_ raw: String) -> PageSpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let number = Int(trimmed) {
+            return .single(number)
+        }
+        return .string(trimmed)
+    }
+
     /// Parses requested numbers alongside any out-of-range or malformed entries.
     func resolve(pageCount: Int) -> (valid: [Int], outOfRange: [Int], malformed: [String]) {
         guard pageCount > 0 else { return ([], [], ["empty document"]) }

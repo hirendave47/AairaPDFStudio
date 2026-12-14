@@ -64,9 +64,19 @@ struct OperationReviewView: View {
                         )
                     }
                 }
+                if !plan.limitations.isEmpty {
+                    ForEach(plan.limitations, id: \.self) { limitation in
+                        InfoBanner(text: limitation, color: .indigo, icon: "exclamationmark.circle.fill")
+                    }
+                }
                 if !plan.warnings.isEmpty {
                     ForEach(plan.warnings, id: \.self) { warning in
                         InfoBanner(text: warning)
+                    }
+                }
+                if !plan.notes.isEmpty {
+                    ForEach(plan.notes, id: \.self) { note in
+                        InfoBanner(text: note, color: .secondary, icon: "note.text")
                     }
                 }
                 ForEach(plan.operations) { operation in

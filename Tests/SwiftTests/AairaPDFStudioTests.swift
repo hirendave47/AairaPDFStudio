@@ -501,4 +501,230 @@ final class AairaPDFStudioTests: XCTestCase {
         XCTAssertEqual(result.finishReason, "stop")
         XCTAssertTrue(result.content.contains("}DRAFT{"))
     }
+
+    private func sampleOCRPage(page: Int = 1, confidence: Double = 0.96, engine: String = "vision") -> OCRPageResult {
+        let words = [
+            OCRWord(text: "R9700", rect: CGRect(x: 40, y: 120, width: 50, height: 14), confidence: confidence),
+            OCRWord(text: "1,19,", rect: CGRect(x: 400, y: 120, width: 32, height: 14), confidence: confidence),
+            OCRWord(text: "915.25", rect: CGRect(x: 432, y: 120, width: 44, height: 14), confidence: confidence)
+        ]
+        let line = OCRLine(
+            text: "R9700 1,19,915.25",
+            rect: CGRect(x: 40, y: 120, width: 436, height: 14),
+            confidence: confidence,
+            words: words
+        )
+        return OCRPageResult(
+            page: page,
+            lines: [line],
+            imageSize: CGSize(width: 595, height: 842),
+            duration: 0.4,
+            engine: engine
+        )
+    }
+
+    func testPlanDecodesOptionalLimitationsAndNotesAndCatalogEnablesScannedReplace() throws {
+        let planner = AIPlanner(client: OMLXClient(config: AIConfig(), session: mockSession()))
+        let raw = """
+        {
+          "summary": "Edit scanned invoice",
+          "limitations": "Raster background color is approximated.",
+          "notes": ["Crucial SSD kept unchanged", "CGST and SGST at 9%"],
+          "operations": [{"id": "op-1", "type": "replace_text", "page": 1, "target_text": "1,19,915.25", "replacement_text": "1,30,915.25"}]
+        }
+        """
+        let plan = try planner.decodePlan(from: raw)
+        XCTAssertEqual(plan.limitations, ["Raster background color is approximated."])
+        XCTAssertEqual(plan.notes, ["Crucial SSD kept unchanged", "CGST and SGST at 9%"])
+
+        let minimal = try planner.decodePlan(from: #"{"summary":"Min","operations":[{"id":"op-1","type":"compress"}]}"#)
+        XCTAssertEqual(minimal.limitations, [])
+        XCTAssertEqual(minimal.notes, [])
+
+        let schema = OperationCatalog.planJSONSchema()
+        let props = try XCTUnwrap(schema["properties"] as? [String: Any])
+        XCTAssertNotNil(props["limitations"])
+        XCTAssertNotNil(props["notes"])
+
+        let replaceDef = try XCTUnwrap(OperationCatalog.definition(for: "replace_text"))
+        XCTAssertFalse(replaceDef.requiresTextLayer)
+        XCTAssertTrue(replaceDef.supportedPDFTypes.contains("scanned"))
+    }
+
+    func testTargetSummaryAndPageSpecEditingHelpers() {
+        let types = [
+            "add_searchable_text", "run_ocr", "recalculate_totals", "generate_corrected_draft",
+            "rotate_pages", "crop_pages", "add_page_numbers", "compress", "extract_text", "extract_tables"
+        ]
+        for opType in types {
+            let op = PlanOperation(id: "id-\(opType)", type: opType)
+            XCTAssertFalse(op.targetSummary.isEmpty)
+            XCTAssertFalse(op.targetSummary.contains(opType), "Unexpected raw type in targetSummary for \(opType): \(op.targetSummary)")
+        }
+
+        XCTAssertNil(PageSpec.fromUserInput("   "))
+        XCTAssertEqual(PageSpec.fromUserInput("1"), .single(1))
+        XCTAssertEqual(PageSpec.fromUserInput("all"), .string("all"))
+        XCTAssertEqual(PageSpec.fromUserInput("1-3"), .string("1-3"))
+        XCTAssertEqual(PageSpec.single(2).editableText, "2")
+        XCTAssertFalse(PageSpec.list([1, 3]).editableText.isEmpty)
+    }
+
+    func testNormalizeDeduplicatesIdempotentOperationsOnly() {
+        let s1 = PlanOperation(id: "op-1", type: "add_searchable_text")
+        var s2 = PlanOperation(id: "op-2", type: "add_searchable_text")
+        s2.language = "eng"
+        var ocr1 = PlanOperation(id: "op-3", type: "run_ocr")
+        ocr1.pages = .single(1)
+        ocr1.dpi = 300
+        var ocr2 = PlanOperation(id: "op-4", type: "run_ocr")
+        ocr2.pages = .single(1)
+        ocr2.language = "eng"
+        var ocrDistinct = PlanOperation(id: "op-5", type: "run_ocr")
+        ocrDistinct.pages = .single(2)
+        ocrDistinct.dpi = 150
+        var rep1 = PlanOperation(id: "op-6", type: "replace_text")
+        rep1.page = 1
+        rep1.targetText = "A"
+        rep1.replacementText = "B"
+        var rep2 = rep1
+        rep2.id = "op-7"
+
+        let normalized = AIPlanner.normalize(ModificationPlan(
+            summary: "Dedup",
+            operations: [s1, s2, ocr1, ocr2, ocrDistinct, rep1, rep2]
+        ))
+        XCTAssertEqual(normalized.operations.map(\.id), ["op-1", "op-3", "op-5", "op-6", "op-7"])
+    }
+
+    func testValidatorScannedReplaceRedundantOCRAndDeterministicCalcDetection() {
+        let scannedDoc = sampleDocument(pageCount: 1, scannedPages: [1], texts: [:])
+
+        var replaceOp = PlanOperation(id: "op-1", type: "replace_text")
+        replaceOp.page = 1
+        replaceOp.targetText = "1,19,915.25"
+        replaceOp.replacementText = "1,30,915.25"
+        let replacePlan = ModificationPlan(summary: "Update price", operations: [replaceOp])
+
+        let withOCR = ModificationPlanValidator.validate(replacePlan, document: scannedDoc, ocrAvailable: true, ocr: [1: sampleOCRPage()])
+        XCTAssertFalse(withOCR.contains { $0.severity == .error })
+        XCTAssertTrue(withOCR.contains { $0.severity == .info })
+
+        let withoutOCR = ModificationPlanValidator.validate(replacePlan, document: scannedDoc, ocrAvailable: false, ocr: [:])
+        XCTAssertFalse(withoutOCR.contains { $0.severity == .error })
+        XCTAssertTrue(withoutOCR.contains { $0.severity == .warning })
+
+        var ocrOp = PlanOperation(id: "op-2", type: "run_ocr")
+        ocrOp.pages = .single(1)
+        let ocrPlan = ModificationPlan(summary: "OCR", operations: [ocrOp])
+        let highConf = ModificationPlanValidator.validate(ocrPlan, document: scannedDoc, ocrAvailable: true, ocr: [1: sampleOCRPage(confidence: 0.95)])
+        XCTAssertTrue(highConf.contains { $0.severity == .warning })
+        let lowConf = ModificationPlanValidator.validate(ocrPlan, document: scannedDoc, ocrAvailable: true, ocr: [1: sampleOCRPage(confidence: 0.55)])
+        XCTAssertFalse(lowConf.contains { $0.severity == .warning })
+
+        XCTAssertTrue(ModificationPlanValidator.missingDeterministicCalculation(
+            plan: replacePlan,
+            instruction: "Change R9700 price to 1,30,915.25, recalculate both GST at 9% and update the grand total"
+        ))
+        var recalcOp = PlanOperation(id: "op-3", type: "recalculate_totals")
+        recalcOp.taxMode = "cgst_sgst"
+        XCTAssertFalse(ModificationPlanValidator.missingDeterministicCalculation(
+            plan: ModificationPlan(summary: "With recalc", operations: [replaceOp, recalcOp]),
+            instruction: "Recalculate both GST at 9% and update the grand total"
+        ))
+        XCTAssertFalse(ModificationPlanValidator.missingDeterministicCalculation(
+            plan: replacePlan,
+            instruction: #"Replace "Total: 100" with "Total: 200""#
+        ))
+        var wm = PlanOperation(id: "op-4", type: "add_watermark")
+        wm.text = "GST INVOICE"
+        XCTAssertFalse(ModificationPlanValidator.missingDeterministicCalculation(
+            plan: ModificationPlan(summary: "Watermark", operations: [wm]),
+            instruction: "Add a GST invoice watermark"
+        ))
+    }
+
+    func testGeneratePlanOneShotRetryForMissingRecalculateTotals() async throws {
+        var config = AIConfig()
+        config.baseURLString = "http://127.0.0.1:8000/v1"
+        config.reasoningModel = "demo-model"
+        let scannedDoc = sampleDocument(pageCount: 1, scannedPages: [1], texts: [:])
+        let prompt = "Change R9700 price to 1,30,915.25 and recalculate CGST, SGST and final total"
+
+        var attempt = 0
+        MockURLProtocol.handler = { req in
+            attempt += 1
+            let content = attempt == 1
+                ? #"{"summary":"Initial","operations":[{"id":"op-1","type":"replace_text","page":1,"target_text":"1,19,915.25","replacement_text":"1,30,915.25"}]}"#
+                : #"{"summary":"Repaired","operations":[{"id":"op-1","type":"recalculate_totals","calculation":{"tax_mode":"cgst_sgst","currency":"INR","items":[{"description":"R9700","quantity":1,"unit_price":130915.25,"tax_rate":18}]}},{"id":"op-2","type":"replace_text","page":1,"target_text":"1,19,915.25","replacement_text":"1,30,915.25"}]}"#
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "model": "demo-model",
+                "choices": [["message": ["content": content], "finish_reason": "stop"]]
+            ])
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+        }
+        let repaired = try await AIPlanner(client: OMLXClient(config: config, localOnly: true, session: mockSession()))
+            .generatePlan(instruction: prompt, document: scannedDoc, ocr: [1: sampleOCRPage()], ocrAvailable: true)
+        XCTAssertEqual(attempt, 2)
+        XCTAssertEqual(repaired.plan.summary, "Repaired")
+        XCTAssertTrue(repaired.plan.operations.contains { $0.type == "recalculate_totals" })
+
+        var fallbackAttempt = 0
+        MockURLProtocol.handler = { req in
+            fallbackAttempt += 1
+            let content = #"{"summary":"StillNoRecalc-\#(fallbackAttempt)","operations":[{"id":"op-1","type":"replace_text","page":1,"target_text":"1,19,915.25","replacement_text":"1,30,915.25"}]}"#
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "model": "demo-model",
+                "choices": [["message": ["content": content], "finish_reason": "stop"]]
+            ])
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+        }
+        let keptInitial = try await AIPlanner(client: OMLXClient(config: config, localOnly: true, session: mockSession()))
+            .generatePlan(instruction: prompt, document: scannedDoc, ocr: [1: sampleOCRPage()], ocrAvailable: true)
+        XCTAssertEqual(fallbackAttempt, 2)
+        XCTAssertEqual(keptInitial.plan.summary, "StillNoRecalc-1")
+        XCTAssertTrue(keptInitial.issues.contains { $0.severity == .warning })
+    }
+
+    func testOCRSidecarEncodingAndPlanHighlightResolver() throws {
+        let ocr = [1: sampleOCRPage()]
+        let data = try WorkspaceManager.encodeOCRSidecarData(ocr)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let pages = try XCTUnwrap(json["pages"] as? [String: Any])
+        let page1 = try XCTUnwrap(pages["1"] as? [String: Any])
+        XCTAssertEqual(page1["engine"] as? String, "vision")
+        XCTAssertEqual((page1["lines"] as? [[String: Any]])?.count, 1)
+        XCTAssertNotNil(page1["average_confidence"])
+
+        var priceOp = PlanOperation(id: "op-price", type: "replace_text")
+        priceOp.page = 1
+        priceOp.targetText = "1,19,915.25"
+        priceOp.replacementText = "1,30,915.25"
+
+        var boxOp = PlanOperation(id: "op-box", type: "redact_region")
+        boxOp.pages = .single(1)
+        boxOp.bbox = [10, 20, 110, 50]
+
+        var disabledOp = PlanOperation(id: "op-off", type: "remove_text")
+        disabledOp.pages = .single(1)
+        disabledOp.targetText = "R9700"
+
+        let plan = ModificationPlan(summary: "Highlights", operations: [priceOp, boxOp, disabledOp])
+        let highlights = PlanHighlightResolver.resolve(
+            plan: plan,
+            enabledIDs: ["op-price", "op-box"],
+            pageCount: 1,
+            ocr: ocr
+        )
+        XCTAssertEqual(highlights.count, 2)
+        let priceHit = try XCTUnwrap(highlights.first { $0.operationID == "op-price" })
+        XCTAssertEqual(priceHit.rect.minX, 400, accuracy: 0.5)
+        XCTAssertEqual(priceHit.rect.width, 76, accuracy: 0.5)
+        XCTAssertEqual(priceHit.kind, .edit)
+        XCTAssertTrue(priceHit.isTopLeftSpace)
+
+        let boxHit = try XCTUnwrap(highlights.first { $0.operationID == "op-box" })
+        XCTAssertEqual(boxHit.rect, CGRect(x: 10, y: 20, width: 100, height: 30))
+        XCTAssertEqual(boxHit.kind, .destructive)
+    }
 }

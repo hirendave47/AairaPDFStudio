@@ -23,7 +23,7 @@ from common import (EngineError, MAX_PAGE_COUNT_DEFAULT, MAX_PDF_BYTES_DEFAULT,
                     sanitize_path, sha256_file, validate_pdf_size, write_json_response)
 from compare_pdf import compare_documents, render_pages
 from inspect_pdf import inspect_document, text_pages
-from ocr_engine import locate_text, ocr_available, ocr_page_text
+from ocr_engine import load_ocr_sidecar, locate_text, ocr_available, ocr_page_text
 from operations import OPERATIONS, catalog, execute_operation
 from schemas import validate_plan_payload
 from validate_pdf import validate_document
@@ -144,6 +144,14 @@ def _execute(request: dict) -> dict:
             "save_options": {"garbage": 3, "deflate": True},
             "mutated": False,
         }
+        raw_sidecar = args.get("ocr_sidecar")
+        if raw_sidecar:
+            sidecar_path = sanitize_path(str(raw_sidecar), allowed_roots=[job_dir])
+            if sidecar_path.is_file():
+                try:
+                    context["ocr_sidecar"] = load_ocr_sidecar(str(sidecar_path))
+                except Exception as exc:
+                    log(f"Ignoring unreadable OCR sidecar: {exc}", "WARN")
         if compression_level == "lossless":
             context["save_options"]["garbage"] = 3
 

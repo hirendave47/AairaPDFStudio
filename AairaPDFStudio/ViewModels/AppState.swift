@@ -46,6 +46,13 @@ struct RecentDocument: Codable, Identifiable, Hashable {
     let pageCount: Int
 }
 
+struct PlanFocusRequest: Equatable {
+    let id = UUID()
+    let page: Int
+    let rect: CGRect?
+    let isTopLeftSpace: Bool
+}
+
 @MainActor
 final class AppState: ObservableObject {
     // MARK: - Published state
@@ -59,6 +66,11 @@ final class AppState: ObservableObject {
     @Published var plan: ModificationPlan?
     @Published var planIssues: [PlanIssue] = []
     @Published var enabledOperationIDs: Set<String> = []
+    @Published var lastPlanInstruction: String = ""
+    @Published var selectedOperationID: String?
+    @Published var planHighlights: [PDFTargetHighlight] = []
+    @Published var showPlanHighlights = true
+    @Published var focusRequest: PlanFocusRequest?
     @Published var aiModels: [AIModel] = []
     @Published var connectionState: ConnectionState = .unknown
     @Published var logs: [ProcessingLogEntry] = []
@@ -418,6 +430,10 @@ final class AppState: ObservableObject {
         plan = nil
         planIssues = []
         enabledOperationIDs = []
+        lastPlanInstruction = ""
+        selectedOperationID = nil
+        planHighlights = []
+        focusRequest = nil
         executionResult = nil
         modifiedDocument = nil
         validationReport = nil
@@ -437,7 +453,7 @@ final class AppState: ObservableObject {
         guard let document, let info = documentInfo, let url = documentURL else { return }
         guard !isRunningOCR else { return }
         isRunningOCR = true
-        defer { isRunningOCR = false; ocrProgress = nil; progressMessage = nil; refreshMemoryUsage() }
+        defer { isRunningOCR = false; ocrProgress = nil; progressMessage = nil; refreshPlanHighlights(); refreshMemoryUsage() }
 
         let targets = pages ?? info.pages.filter { $0.classification == "scanned" || $0.classification == "hybrid" }.map(\.number)
         guard !targets.isEmpty else {
@@ -700,8 +716,11 @@ final class AppState: ObservableObject {
             plan = proposed
             planIssues = mergedIssues
             enabledOperationIDs = Set(proposed.operations.map(\.id))
+            lastPlanInstruction = trimmed
+            selectedOperationID = nil
             planSource = outcome.rawResponse
             redoPlans = []
+            refreshPlanHighlights()
 
             if settings.recordHistory {
                 aiTurns.insert(AITurn(
@@ -715,19 +734,26 @@ final class AppState: ObservableObject {
                 ), at: 0)
             }
 
+            // Emit individual advisories first so the bottom footer ticker stays pinned to the crisp outcome line.
+            for limitation in proposed.limitations { log(.info, "Plan", "Limitation: \(limitation)") }
+            for warning in proposed.warnings { log(.warning, "Plan", warning) }
+            for note in proposed.notes { log(.info, "Plan", note) }
+            for issue in mergedIssues where issue.severity != .info {
+                log(issue.severity == .error ? .error : .warning, "Validate", issue.message)
+            }
+            let warningCount = proposed.warnings.count + mergedIssues.filter { $0.severity == .warning }.count
+            let errorCount = mergedIssues.filter { $0.severity == .error }.count
             let retryLabel: String? = outcome.attempts > 1
                 ? (outcome.attempts == 2 ? "retried once" : "retried \(outcome.attempts - 1) times")
                 : nil
             let suffix = [
                 retryLabel,
-                outcome.usedVisionModel ? "vision-assisted" : nil
+                outcome.usedVisionModel ? "vision-assisted" : nil,
+                errorCount > 0 ? "\(errorCount) error(s)" : nil,
+                warningCount > 0 ? "\(warningCount) warning(s)" : nil
             ].compactMap { $0 }.joined(separator: ", ")
             log(.success, "Plan",
                 "\(proposed.operations.count) operation(s) proposed in \(String(format: "%.1f s", outcome.duration))\(suffix.isEmpty ? "" : " (\(suffix))")")
-            for warning in proposed.warnings { log(.warning, "Plan", warning) }
-            for issue in mergedIssues where issue.severity != .info {
-                log(issue.severity == .error ? .error : .warning, "Validate", issue.message)
-            }
         } catch is CancellationError {
             // Cancelled intentionally by user.
         } catch {
@@ -786,6 +812,76 @@ final class AppState: ObservableObject {
         } else {
             enabledOperationIDs.insert(id)
         }
+        refreshPlanHighlights()
+    }
+
+    func setAllOperationsEnabled(_ enabled: Bool) {
+        guard let plan else { return }
+        enabledOperationIDs = enabled ? Set(plan.operations.map(\.id)) : []
+        refreshPlanHighlights()
+    }
+
+    func updateOperation(_ updated: PlanOperation) {
+        guard var current = plan,
+              let index = current.operations.firstIndex(where: { $0.id == updated.id }) else { return }
+        current.operations[index] = updated
+        plan = current
+        revalidateCurrentPlan()
+        refreshPlanHighlights()
+        if let job {
+            Task { try? await WorkspaceManager.shared.writePlan(current, to: job) }
+        }
+    }
+
+    func focusOperation(_ operation: PlanOperation) {
+        selectedOperationID = operation.id
+        if let firstHighlight = planHighlights.first(where: { $0.operationID == operation.id }) {
+            currentPage = firstHighlight.page
+            focusRequest = PlanFocusRequest(
+                page: firstHighlight.page,
+                rect: firstHighlight.rect,
+                isTopLeftSpace: firstHighlight.isTopLeftSpace
+            )
+            return
+        }
+        if let page = ModificationPlanValidator.targetPages(
+            operation,
+            pageCount: documentInfo?.pageCount ?? 1
+        ).first {
+            currentPage = page
+            focusRequest = PlanFocusRequest(page: page, rect: nil, isTopLeftSpace: true)
+        }
+    }
+
+    func revalidateCurrentPlan() {
+        guard let plan, let info = documentInfo else {
+            planIssues = []
+            return
+        }
+        let allowUserPaths = plan.operations.contains { $0.type == "merge_documents" }
+        planIssues = ModificationPlanValidator.validate(
+            plan,
+            document: info,
+            ocrAvailable: true,
+            ocr: ocrResults,
+            allowUserPaths: allowUserPaths,
+            instruction: lastPlanInstruction
+        )
+    }
+
+    func refreshPlanHighlights() {
+        guard let plan else {
+            planHighlights = []
+            return
+        }
+        let count = documentInfo?.pageCount ?? document?.pageCount ?? 1
+        planHighlights = PlanHighlightResolver.resolve(
+            plan: plan,
+            enabledIDs: enabledOperationIDs,
+            pageCount: count,
+            ocr: ocrResults,
+            document: document
+        )
     }
 
     var activePlan: ModificationPlan? {
@@ -797,6 +893,8 @@ final class AppState: ObservableObject {
             operations: operations,
             documentType: plan.documentType,
             warnings: plan.warnings,
+            limitations: plan.limitations,
+            notes: plan.notes,
             validationRequired: plan.validationRequired,
             requiresReview: plan.requiresReview
         )
@@ -817,7 +915,9 @@ final class AppState: ObservableObject {
         return ModificationPlan(
             summary: summary,
             operations: operations,
-            warnings: plans.flatMap(\.warnings)
+            warnings: plans.flatMap(\.warnings),
+            limitations: plans.flatMap(\.limitations),
+            notes: plans.flatMap(\.notes)
         )
     }
 
@@ -871,6 +971,7 @@ final class AppState: ObservableObject {
                 sourceURL: url,
                 job: job,
                 pythonExecutable: effectivePython,
+                ocrResults: ocrResults,
                 ocrLanguage: Self.tesseractLanguage(from: settings.ocrLanguages),
                 ocrPreprocess: settings.ocrPreprocess,
                 imageQuality: settings.outputQuality,
@@ -1054,6 +1155,7 @@ final class AppState: ObservableObject {
                 sourceURL: url,
                 job: job,
                 pythonExecutable: effectivePython,
+                ocrResults: ocrResults,
                 ocrLanguage: Self.tesseractLanguage(from: settings.ocrLanguages),
                 ocrPreprocess: settings.ocrPreprocess,
                 imageQuality: settings.outputQuality,

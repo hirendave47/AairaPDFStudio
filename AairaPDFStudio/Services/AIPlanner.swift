@@ -185,14 +185,25 @@ actor AIPlanner {
         var issues = ModificationPlanValidator.validate(plan,
                                                         document: document,
                                                         ocrAvailable: ocrAvailable,
-                                                        ocr: ocr)
+                                                        ocr: ocr,
+                                                        instruction: instruction)
 
         let blocking = issues.filter { $0.severity == .error }
-        if !blocking.isEmpty {
+        let needsCalcRetry = ModificationPlanValidator.missingDeterministicCalculation(plan: plan,
+                                                                                       instruction: instruction)
+        if !blocking.isEmpty || needsCalcRetry {
+            var retryIssues = blocking
+            if needsCalcRetry {
+                retryIssues.append(PlanIssue(
+                    severity: .error,
+                    message: "The instruction asks to recalculate totals or tax, so include a recalculate_totals operation with a structured calculation object (items, quantities, unit_price, tax_rate, tax_mode, currency) instead of computing totals in warnings or prose.",
+                    operationID: nil
+                ))
+            }
             let retryMessage = PromptLibrary.retryPrompt(
                 original: instruction,
                 previousResponse: currentResult.content,
-                issues: blocking
+                issues: retryIssues
             )
             let hasSchemaMismatch = blocking.contains {
                 $0.message.contains("unsupported parameter") || $0.message.contains("missing required parameter")
@@ -204,16 +215,27 @@ actor AIPlanner {
             )
             attempts += 1
             duration += second.duration
-            raw = second.content
             if let repaired = try? decodePlan(from: second.content, finishReason: second.finishReason) {
                 let repairedIssues = ModificationPlanValidator.validate(repaired,
                                                                         document: document,
                                                                         ocrAvailable: ocrAvailable,
-                                                                        ocr: ocr)
-                if repairedIssues.filter({ $0.severity == .error }).count <= blocking.count {
+                                                                        ocr: ocr,
+                                                                        instruction: instruction)
+                let repairedBlocking = repairedIssues.filter { $0.severity == .error }
+                let repairedNeedsCalc = ModificationPlanValidator.missingDeterministicCalculation(plan: repaired,
+                                                                                                  instruction: instruction)
+                let improved: Bool
+                if !blocking.isEmpty {
+                    improved = repairedBlocking.count < blocking.count
+                        || (repairedBlocking.count == blocking.count && (!repairedNeedsCalc || !needsCalcRetry))
+                } else {
+                    improved = repairedBlocking.isEmpty && !repairedNeedsCalc
+                }
+                if improved {
                     plan = repaired
                     issues = repairedIssues
                     currentResult = second
+                    raw = second.content
                 }
             }
         }
@@ -234,7 +256,8 @@ actor AIPlanner {
             issues = ModificationPlanValidator.validate(plan,
                                                         document: document,
                                                         ocrAvailable: ocrAvailable,
-                                                        ocr: ocr)
+                                                        ocr: ocr,
+                                                        instruction: instruction)
             issues.append(PlanIssue(
                 severity: .warning,
                 message: "The model omitted the target text, so the quoted text from your instruction was used. Please confirm it is correct.",
@@ -556,7 +579,68 @@ actor AIPlanner {
             }
             return operation
         }
+        plan.operations = deduplicateIdempotentOperations(plan.operations)
         return plan
+    }
+
+    nonisolated private static let idempotentOperationTypes: Set<String> = [
+        "add_searchable_text", "run_ocr", "extract_text", "extract_tables",
+        "compress", "recalculate_totals", "convert_amount_to_words", "extract_pages"
+    ]
+
+    nonisolated private static func deduplicateIdempotentOperations(_ operations: [PlanOperation]) -> [PlanOperation] {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var seenFingerprints = Set<String>()
+        var result: [PlanOperation] = []
+        result.reserveCapacity(operations.count)
+
+        for operation in operations {
+            guard idempotentOperationTypes.contains(operation.type),
+                  let fingerprint = canonicalFingerprint(for: operation, encoder: encoder) else {
+                result.append(operation)
+                continue
+            }
+            if seenFingerprints.insert(fingerprint).inserted {
+                result.append(operation)
+            }
+        }
+        return result
+    }
+
+    nonisolated private static func canonicalFingerprint(for operation: PlanOperation, encoder: JSONEncoder) -> String? {
+        guard let data = try? encoder.encode(operation),
+              var dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        for ignored in ["id", "rationale", "requires_review", "unknown_keys"] {
+            dict.removeValue(forKey: ignored)
+        }
+        dict = dict.filter { !($0.value is NSNull) }
+        if let page = dict.removeValue(forKey: "page"), dict["pages"] == nil {
+            dict["pages"] = "\(page)"
+        } else if let pages = dict["pages"] as? Int {
+            dict["pages"] = "\(pages)"
+        } else if let pages = dict["pages"] as? String {
+            dict["pages"] = pages.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        if operation.type == "add_searchable_text" || operation.type == "run_ocr" {
+            let lang = (dict["language"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            dict["language"] = (lang?.isEmpty == false) ? lang! : "eng"
+        }
+        if operation.type == "run_ocr" {
+            if dict["pages"] == nil { dict["pages"] = "all" }
+            if dict["dpi"] == nil { dict["dpi"] = 300 }
+        } else if operation.type == "extract_text" || operation.type == "extract_tables" {
+            if dict["pages"] == nil { dict["pages"] = "all" }
+        } else if operation.type == "compress" {
+            let level = (dict["level"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            dict["level"] = (level?.isEmpty == false) ? level! : "lossless"
+        }
+        guard let canonical = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else {
+            return nil
+        }
+        return String(data: canonical, encoding: .utf8)
     }
 
     /// Tolerates reasoning tags, code fences, trailing commas, and prose around the JSON payload.

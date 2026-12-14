@@ -18,6 +18,10 @@ struct PDFWorkspaceView: View {
         }
     }
 
+    private var visibleHighlights: [PDFTargetHighlight] {
+        state.showPlanHighlights ? state.planHighlights : []
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if state.document == nil {
@@ -64,6 +68,13 @@ struct PDFWorkspaceView: View {
         .onChange(of: state.currentPage) { _, newValue in
             proxy.goToPage(newValue)
         }
+        .onChange(of: state.focusRequest) { _, request in
+            guard let request else { return }
+            if state.viewerMode == .diff {
+                state.viewerMode = .original
+            }
+            proxy.jump(toPage: request.page, rect: request.rect, isTopLeftSpace: request.isTopLeftSpace)
+        }
         .onChange(of: state.viewerMode) { _, mode in
             if mode == .compare, let primary = proxy.primary, let secondary = proxy.secondary {
                 sync.bind(primary, secondary)
@@ -78,8 +89,12 @@ struct PDFWorkspaceView: View {
     private var viewerContent: some View {
         switch state.viewerMode {
         case .original:
-            PDFKitView(document: state.document, currentPage: $state.currentPage,
-                       proxy: proxy, role: .primary)
+            PDFKitView(document: state.document,
+                       currentPage: $state.currentPage,
+                       proxy: proxy,
+                       role: .primary,
+                       highlights: visibleHighlights,
+                       selectedOperationID: state.selectedOperationID)
         case .modified:
             PDFKitView(document: state.modifiedDocument ?? state.document,
                        currentPage: $state.currentPage,
@@ -96,7 +111,9 @@ struct PDFWorkspaceView: View {
         case .compare:
             HSplitView {
                 panel(title: "Original", subtitle: originalSubtitle, document: state.document,
-                      role: .primary, tint: .secondary)
+                      role: .primary, tint: .secondary,
+                      highlights: visibleHighlights,
+                      selectedOperationID: state.selectedOperationID)
                 panel(title: "Modified", subtitle: modifiedSubtitle,
                       document: state.modifiedDocument, role: .secondary,
                       tint: state.validationReport?.failed == true ? .red : .green)
@@ -166,7 +183,9 @@ struct PDFWorkspaceView: View {
     }
 
     private func panel(title: String, subtitle: String, document: PDFDocument?,
-                       role: PDFKitView.PDFViewProxyRole, tint: Color) -> some View {
+                       role: PDFKitView.PDFViewProxyRole, tint: Color,
+                       highlights: [PDFTargetHighlight] = [],
+                       selectedOperationID: String? = nil) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(title).font(.caption.weight(.semibold))
@@ -178,7 +197,9 @@ struct PDFWorkspaceView: View {
             .padding(.vertical, 5)
             .background(Color(nsColor: .controlBackgroundColor))
             PDFKitView(document: document, currentPage: $state.currentPage,
-                       sync: sync, proxy: proxy, role: role)
+                       sync: sync, proxy: proxy, role: role,
+                       highlights: highlights,
+                       selectedOperationID: selectedOperationID)
         }
         .frame(minWidth: 260)
     }
@@ -267,6 +288,16 @@ struct PDFWorkspaceView: View {
             if let ocr = state.ocrResults[state.currentPage] {
                 Badge(text: "\(ocr.engineDisplayName) \(Int(ocr.averageConfidence * 100))%",
                       color: ocr.isLowConfidence ? .orange : .blue)
+            }
+            if !state.planHighlights.isEmpty {
+                Toggle(isOn: $state.showPlanHighlights) {
+                    Label("\(state.planHighlights.count)", systemImage: "viewfinder")
+                        .font(.caption)
+                }
+                .toggleStyle(.button)
+                .disabled(state.viewerMode == .modified || state.viewerMode == .diff)
+                .help("Highlight targeted plan regions on the original PDF")
+                .accessibilityLabel("Toggle proposed operation target highlights")
             }
             Toggle(isOn: Binding(
                 get: { state.viewerMode == .compare },

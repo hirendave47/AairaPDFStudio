@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import PDFKit
 
 private struct DynamicCodingKey: CodingKey {
     var stringValue: String
@@ -14,19 +16,24 @@ struct ModificationPlan: Codable, Identifiable, Equatable, Sendable {
     var summary: String
     var operations: [PlanOperation]
     var warnings: [String] = []
+    var limitations: [String] = []
+    var notes: [String] = []
     var validationRequired: Bool = true
     var requiresReview: Bool = true
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, documentType, summary, operations, warnings, validationRequired, requiresReview
+        case schemaVersion, documentType, summary, operations, warnings, limitations, notes, validationRequired, requiresReview
     }
 
     init(summary: String, operations: [PlanOperation], documentType: String? = nil,
-         warnings: [String] = [], validationRequired: Bool = true, requiresReview: Bool = true) {
+         warnings: [String] = [], limitations: [String] = [], notes: [String] = [],
+         validationRequired: Bool = true, requiresReview: Bool = true) {
         self.summary = summary
         self.operations = operations
         self.documentType = documentType
         self.warnings = warnings
+        self.limitations = limitations
+        self.notes = notes
         self.validationRequired = validationRequired
         self.requiresReview = requiresReview
     }
@@ -38,7 +45,9 @@ struct ModificationPlan: Codable, Identifiable, Equatable, Sendable {
         summary = try container.decodeLossyStringIfPresent(forKey: .summary) ?? "Proposed changes"
         // Require a valid operations array rather than silently substituting [].
         operations = try container.decode([PlanOperation].self, forKey: .operations)
-        warnings = try container.decodeLossyWarningsIfPresent(forKey: .warnings) ?? []
+        warnings = try container.decodeLossyStringListIfPresent(forKey: .warnings) ?? []
+        limitations = try container.decodeLossyStringListIfPresent(forKey: .limitations) ?? []
+        notes = try container.decodeLossyStringListIfPresent(forKey: .notes) ?? []
         let decodedValidation = try container.decodeLossyBoolIfPresent(forKey: .validationRequired)
         let decodedReview = try container.decodeLossyBoolIfPresent(forKey: .requiresReview)
         validationRequired = decodedValidation ?? decodedReview ?? true
@@ -256,8 +265,23 @@ struct PlanOperation: Codable, Identifiable, Equatable, Sendable {
         return heading
     }
 
+    var pageScopeLabel: String {
+        if let pages { return pages.displayLabel }
+        if let page { return "Page \(page)" }
+        return "All pages"
+    }
+
+    var editablePageText: String {
+        if let pages { return pages.editableText }
+        if let page { return String(page) }
+        return ""
+    }
+
     var targetSummary: String {
         if let targetText, !targetText.isEmpty {
+            if type == "replace_text", let replacementText {
+                return "“\(targetText)” → “\(replacementText)”"
+            }
             if let replacementText, !replacementText.isEmpty {
                 return "“\(targetText)” → “\(replacementText)”"
             }
@@ -267,15 +291,127 @@ struct PlanOperation: Codable, Identifiable, Equatable, Sendable {
         if let bbox, bbox.count == 4 {
             return String(format: "Box [%.0f, %.0f, %.0f, %.0f]", bbox[0], bbox[1], bbox[2], bbox[3])
         }
-        if let header { return header }
-        if let footer { return footer }
-        if let fields { return fields.keys.sorted().joined(separator: ", ") }
-        if let amount { return "\(amount.displayString) \(currency ?? "INR")" }
-        if let level { return "Level: \(level)" }
-        if let every { return "Every \(every) page(s)" }
-        if let title { return title }
-        if let files { return "\(files.count) file(s)" }
-        return type
+        if let header, !header.isEmpty {
+            if let footer, !footer.isEmpty { return "Header: \(header) · Footer: \(footer)" }
+            return "Header: \(header)"
+        }
+        if let footer, !footer.isEmpty { return "Footer: \(footer)" }
+        if let fields, !fields.isEmpty { return fields.keys.sorted().joined(separator: ", ") }
+        if let amount {
+            let code = (currency ?? "INR").uppercased()
+            if let system, !system.isEmpty {
+                return "\(amount.displayString) \(code) (\(system))"
+            }
+            return "\(amount.displayString) \(code)"
+        }
+
+        switch type {
+        case "add_searchable_text":
+            let lang = (language?.isEmpty == false ? language! : "eng")
+            return "Invisible OCR layer (\(lang)) · side-output PDF"
+        case "run_ocr":
+            let lang = (language?.isEmpty == false ? language! : "eng")
+            let targetDPI = dpi ?? 300
+            return "\(pageScopeLabel) · \(lang) · \(targetDPI) DPI · JSON side output"
+        case "recalculate_totals":
+            var parts: [String] = []
+            let lineItems = calculation?["items"]?.arrayValue
+                ?? calculation?["lines"]?.arrayValue
+                ?? items
+                ?? lines
+            if let count = lineItems?.count, count > 0 {
+                parts.append(count == 1 ? "1 line item" : "\(count) line items")
+            }
+            if let rawMode = (calculation?["tax_mode"]?.stringValue ?? taxMode)?.lowercased(), !rawMode.isEmpty {
+                let label: String
+                switch rawMode {
+                case "cgst_sgst": label = "CGST + SGST"
+                case "igst": label = "IGST"
+                case "vat": label = "VAT"
+                case "none": label = "No tax"
+                default: label = rawMode.uppercased()
+                }
+                parts.append(label)
+            }
+            if let expected = calculation?["expected_total"] ?? expectedTotal {
+                let code = (calculation?["currency"]?.stringValue ?? currency ?? "INR").uppercased()
+                parts.append("Expected \(expected.displayString) \(code)")
+            } else if let code = (calculation?["currency"]?.stringValue ?? currency)?.uppercased(), !code.isEmpty {
+                parts.append(code)
+            }
+            return parts.isEmpty ? "Deterministic total calculation" : parts.joined(separator: " · ")
+        case "generate_corrected_draft":
+            var parts: [String] = []
+            if let title, !title.isEmpty { parts.append(title) }
+            if let subtitle, !subtitle.isEmpty { parts.append(subtitle) }
+            let lineItems = calculation?["items"]?.arrayValue ?? calculation?["lines"]?.arrayValue ?? items
+            if let count = lineItems?.count, count > 0 {
+                parts.append(count == 1 ? "1 item" : "\(count) items")
+            }
+            parts.append(parts.isEmpty ? "Unsigned revision draft PDF (side output)" : "unsigned draft PDF")
+            return parts.joined(separator: " · ")
+        case "extract_text":
+            return "\(pageScopeLabel) · JSON side output"
+        case "extract_tables":
+            return "Ruled tables (\(pageScopeLabel)) · JSON side output"
+        case "extract_pages":
+            return "Save \(pageScopeLabel.lowercased()) as a separate PDF"
+        case "split_document":
+            if let every { return "Every \(every) page(s) · separate PDFs" }
+            if let parts, !parts.isEmpty { return "\(parts.count) part(s) · separate PDFs" }
+            return "Split into separate PDFs"
+        case "rotate_pages":
+            if let angle { return "Rotate \(angle)° clockwise" }
+            return "Rotate selected pages"
+        case "delete_pages":
+            return "Remove \(pageScopeLabel.lowercased()) from output"
+        case "reorder_pages":
+            if let order, !order.isEmpty {
+                let preview = order.prefix(8).map(String.init).joined(separator: ", ")
+                return "Order: \(preview)\(order.count > 8 ? "…" : "")"
+            }
+            return "Reorder document pages"
+        case "crop_pages":
+            if let box, box.count == 4 {
+                return String(format: "Crop box [%.0f, %.0f, %.0f, %.0f]", box[0], box[1], box[2], box[3])
+            }
+            if let margin { return "Trim \(Int(margin.rounded())) pt margin" }
+            return "Trim page margins"
+        case "add_page_numbers":
+            var parts: [String] = []
+            let pos = (position ?? "bottom_center").replacingOccurrences(of: "_", with: " ").capitalized
+            parts.append(pos)
+            if let format, !format.isEmpty { parts.append(format) }
+            if let start { parts.append("start \(start)") }
+            return parts.joined(separator: " · ")
+        case "update_metadata":
+            let present = [("title", title), ("author", author), ("subject", subject),
+                           ("keywords", keywords), ("creator", creator), ("producer", producer)]
+                .compactMap { key, val -> String? in
+                    guard let val, !val.isEmpty else { return nil }
+                    return key
+                }
+            if present == ["title"], let title { return "Title: \(title)" }
+            return present.isEmpty ? "Update PDF metadata" : "Fields: \(present.joined(separator: ", "))"
+        case "compress":
+            let profile = level ?? "lossless"
+            if let imageQuality { return "Profile: \(profile) · quality \(imageQuality)%" }
+            return "Profile: \(profile)"
+        case "merge_documents":
+            let count = files?.count ?? 0
+            return count == 1 ? "1 PDF file" : "\(count) PDF files"
+        case "add_annotation":
+            let kind = (annotation ?? "highlight").capitalized
+            if let note, !note.isEmpty { return "\(kind): \(note)" }
+            return "\(kind) on \(pageScopeLabel.lowercased())"
+        default:
+            if let level { return "Level: \(level)" }
+            if let every { return "Every \(every) page(s)" }
+            if let title, !title.isEmpty { return title }
+            if let files { return "\(files.count) file(s)" }
+            return OperationCatalog.definition(for: type)?.summary
+                ?? type.replacingOccurrences(of: "_", with: " ").capitalized
+        }
     }
 
     /// Returns any encoded non-null snake_case parameter names that are not allowed for this operation type.
@@ -304,6 +440,206 @@ struct AITurn: Identifiable, Sendable {
     let model: String
     let duration: Double
     let usage: ChatUsage?
+}
+
+/// Non-destructive visual highlight mapped from a proposed operation onto a PDF page.
+struct PDFTargetHighlight: Identifiable, Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case destructive
+        case edit
+        case annotation
+    }
+
+    let id: String
+    let operationID: String
+    let page: Int
+    let rect: CGRect
+    /// True when `rect` uses upright top-left PDF point coordinates (OCR/PyMuPDF/bbox).
+    /// False when `rect` is already in PDFKit raw page coordinate space (bottom-left).
+    let isTopLeftSpace: Bool
+    let label: String
+    let kind: Kind
+}
+
+/// Resolves visual preview bounding boxes for proposed plan operations using explicit boxes,
+/// cached OCR lines/words, and (when available) PDFKit native text search.
+enum PlanHighlightResolver {
+    static func resolve(plan: ModificationPlan,
+                        enabledIDs: Set<String>,
+                        pageCount: Int,
+                        ocr: [Int: OCRPageResult],
+                        document: PDFDocument? = nil,
+                        maxRectsPerOperation: Int = 24) -> [PDFTargetHighlight] {
+        var highlights: [PDFTargetHighlight] = []
+        for operation in plan.operations where enabledIDs.contains(operation.id) {
+            let kind: PDFTargetHighlight.Kind
+            switch operation.type {
+            case "remove_text", "redact_region": kind = .destructive
+            case "add_annotation": kind = .annotation
+            default: kind = .edit
+            }
+            let pages = ModificationPlanValidator.targetPages(operation, pageCount: max(1, pageCount))
+            var countForOp = 0
+
+            func append(_ rect: CGRect, page: Int, topLeft: Bool) {
+                guard countForOp < maxRectsPerOperation, rect.width > 0.5, rect.height > 0.5 else { return }
+                countForOp += 1
+                highlights.append(PDFTargetHighlight(
+                    id: "\(operation.id)-p\(page)-\(countForOp)",
+                    operationID: operation.id,
+                    page: page,
+                    rect: rect,
+                    isTopLeftSpace: topLeft,
+                    label: operation.displayTitle,
+                    kind: kind
+                ))
+            }
+
+            if let bbox = operation.bbox, bbox.count == 4 {
+                let rect = CGRect(x: bbox[0], y: bbox[1], width: bbox[2] - bbox[0], height: bbox[3] - bbox[1])
+                for page in pages { append(rect, page: page, topLeft: true) }
+                continue
+            }
+            if let box = operation.box, box.count == 4 {
+                let rect = CGRect(x: box[0], y: box[1], width: box[2] - box[0], height: box[3] - box[1])
+                for page in pages { append(rect, page: page, topLeft: true) }
+                continue
+            }
+            guard let rawTarget = operation.targetText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawTarget.isEmpty else {
+                continue
+            }
+            let mode = operation.match ?? "exact"
+            let pageSet = Set(pages)
+            var nativeMatchedPages = Set<Int>()
+
+            if let document, mode != "regex" {
+                let selections = document.findString(rawTarget, withOptions: [.caseInsensitive])
+                for selection in selections {
+                    guard countForOp < maxRectsPerOperation else { break }
+                    for pdfPage in selection.pages {
+                        let pageNumber = document.index(for: pdfPage) + 1
+                        guard pageSet.contains(pageNumber) else { continue }
+                        let bounds = selection.bounds(for: pdfPage)
+                        if bounds.width > 0.5, bounds.height > 0.5 {
+                            nativeMatchedPages.insert(pageNumber)
+                            append(bounds, page: pageNumber, topLeft: false)
+                        }
+                    }
+                }
+            }
+
+            let preferSpan = (operation.type == "replace_text")
+            for page in pages where !nativeMatchedPages.contains(page) {
+                guard let ocrPage = ocr[page], !ocrPage.lines.isEmpty else { continue }
+                for rect in matchRects(target: rawTarget, in: ocrPage, mode: mode, preferSpan: preferSpan) {
+                    append(rect, page: page, topLeft: true)
+                }
+            }
+        }
+        return highlights
+    }
+
+    static func matchRects(target: String,
+                           in ocrPage: OCRPageResult,
+                           mode: String = "exact",
+                           preferSpan: Bool = true) -> [CGRect] {
+        let needle = normalizeWhitespace(target).lowercased()
+        guard !needle.isEmpty else { return [] }
+        let needleTokens = needle.split(separator: " ").map(String.init)
+        var rects: [CGRect] = []
+
+        for line in ocrPage.lines {
+            let normalizedLine = normalizeWhitespace(line.text).lowercased()
+            if mode == "regex" {
+                if let regex = try? NSRegularExpression(pattern: target, options: [.caseInsensitive]),
+                   regex.firstMatch(in: line.text, range: NSRange(line.text.startIndex..<line.text.endIndex, in: line.text)) != nil {
+                    rects.append(line.rect)
+                }
+                continue
+            }
+            if normalizedLine == needle {
+                rects.append(line.rect)
+                continue
+            }
+            if mode == "exact" || preferSpan {
+                let spanRects = wordSpanRects(needleTokens: needleTokens, line: line)
+                if !spanRects.isEmpty {
+                    rects.append(contentsOf: spanRects)
+                    continue
+                }
+                if let range = line.text.range(of: target, options: [.caseInsensitive]),
+                   !line.text.isEmpty,
+                   mode == "contains" || isBoundaryMatch(range, in: line.text) {
+                    let total = Double(line.text.count)
+                    let startOffset = Double(line.text.distance(from: line.text.startIndex, to: range.lowerBound))
+                    let length = Double(line.text.distance(from: range.lowerBound, to: range.upperBound))
+                    let x = line.rect.minX + line.rect.width * (startOffset / total)
+                    let w = max(4.0, line.rect.width * (length / total))
+                    rects.append(CGRect(x: x, y: line.rect.minY, width: w, height: line.rect.height))
+                    continue
+                }
+            }
+            if mode == "contains", normalizedLine.contains(needle) {
+                rects.append(line.rect)
+            }
+        }
+        return rects
+    }
+
+    private static func wordSpanRects(needleTokens: [String], line: OCRLine) -> [CGRect] {
+        let words = line.words
+        guard !needleTokens.isEmpty, words.count >= needleTokens.count else { return [] }
+        let wordTokens = words.map { normalizeWhitespace($0.text).lowercased() }
+        let span = needleTokens.count
+        var rects: [CGRect] = []
+        for start in 0...(wordTokens.count - span) {
+            if Array(wordTokens[start..<(start + span)]) == needleTokens {
+                let union = words[start..<(start + span)].reduce(CGRect.null) { $0.union($1.rect) }
+                if !union.isNull { rects.append(union) }
+            }
+        }
+        if !rects.isEmpty { return rects }
+        let compactNeedle = needleTokens.joined()
+        for start in 0..<words.count {
+            var combined = ""
+            var union = CGRect.null
+            for end in start..<min(words.count, start + 12) {
+                combined += wordTokens[end]
+                union = union.union(words[end].rect)
+                if combined == compactNeedle {
+                    if !union.isNull { rects.append(union) }
+                    break
+                }
+                if combined.count >= compactNeedle.count { break }
+            }
+        }
+        return rects
+    }
+
+    private static func isBoundaryMatch(_ range: Range<String.Index>, in text: String) -> Bool {
+        let leftOK: Bool
+        if range.lowerBound == text.startIndex {
+            leftOK = true
+        } else {
+            let prev = text[text.index(before: range.lowerBound)]
+            leftOK = !(prev.isLetter || prev.isNumber)
+        }
+        let rightOK: Bool
+        if range.upperBound == text.endIndex {
+            rightOK = true
+        } else {
+            let next = text[range.upperBound]
+            rightOK = !(next.isLetter || next.isNumber)
+        }
+        return leftOK && rightOK
+    }
+
+    private static func normalizeWhitespace(_ text: String) -> String {
+        text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
 }
 
 private extension KeyedDecodingContainer {
@@ -363,7 +699,7 @@ private extension KeyedDecodingContainer {
         )
     }
 
-    func decodeLossyWarningsIfPresent(forKey key: Key) throws -> [String]? {
+    func decodeLossyStringListIfPresent(forKey key: Key) throws -> [String]? {
         guard !isMissingOrNull(forKey: key) else { return nil }
         if let list = try? decode([String].self, forKey: key) { return list }
         if let single = try? decode(String.self, forKey: key) {

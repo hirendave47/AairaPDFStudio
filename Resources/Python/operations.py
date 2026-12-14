@@ -107,6 +107,90 @@ def redact_rects(page: pymupdf.Page, rects: list[pymupdf.Rect], fill=(1.0, 1.0, 
     page.apply_redactions(images=images)
 
 
+def _sample_region_colors(
+    page: pymupdf.Page, rect: pymupdf.Rect
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Sample background fill and ink foreground RGB (0–1) around a scanned box."""
+    default = ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+    try:
+        clip = pymupdf.Rect(
+            max(page.rect.x0, rect.x0 - 3.0),
+            max(page.rect.y0, rect.y0 - 3.0),
+            min(page.rect.x1, rect.x1 + 3.0),
+            min(page.rect.y1, rect.y1 + 3.0),
+        )
+        if clip.width < 2.0 or clip.height < 2.0:
+            return default
+        pix = page.get_pixmap(dpi=150, clip=clip, colorspace=pymupdf.csRGB, alpha=False)
+        w, h = pix.width, pix.height
+        if w < 4 or h < 4:
+            return default
+        data = pix.samples
+        border: list[tuple[int, int, int]] = []
+        inner: list[tuple[float, int, int, int]] = []
+        stride = w * 3
+        for y in range(h):
+            row_off = y * stride
+            is_border_y = y <= 1 or y >= h - 2
+            for x in range(w):
+                idx = row_off + x * 3
+                r, g, b = data[idx], data[idx + 1], data[idx + 2]
+                if is_border_y or x <= 1 or x >= w - 2:
+                    border.append((r, g, b))
+                else:
+                    lum = 0.299 * r + 0.587 * g + 0.114 * b
+                    inner.append((lum, r, g, b))
+        if not border:
+            return default
+        mid = len(border) // 2
+        bg_r = sorted(p[0] for p in border)[mid]
+        bg_g = sorted(p[1] for p in border)[mid]
+        bg_b = sorted(p[2] for p in border)[mid]
+        bg = (bg_r / 255.0, bg_g / 255.0, bg_b / 255.0)
+        bg_lum = 0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b
+
+        fg = (0.08, 0.08, 0.08) if bg_lum >= 128.0 else (0.95, 0.95, 0.95)
+        if inner:
+            inner.sort(key=lambda item: item[0], reverse=(bg_lum < 128.0))
+            sample_count = max(1, len(inner) // 8)
+            ink = inner[:sample_count]
+            imid = len(ink) // 2
+            fg_r = sorted(p[1] for p in ink)[imid]
+            fg_g = sorted(p[2] for p in ink)[imid]
+            fg_b = sorted(p[3] for p in ink)[imid]
+            fg_lum = 0.299 * fg_r + 0.587 * fg_g + 0.114 * fg_b
+            if abs(bg_lum - fg_lum) >= 40.0:
+                fg = (fg_r / 255.0, fg_g / 255.0, fg_b / 255.0)
+        return (bg, fg)
+    except Exception:
+        return default
+
+
+def _aligned_textbox(page_rect: pymupdf.Rect, rect: pymupdf.Rect, needed_width: float,
+                     fontsize: float, align: int, via_ocr: bool) -> pymupdf.Rect:
+    pad_x = 1.0 if via_ocr else 4.0
+    extra = 3.0 if via_ocr else 6.0
+    margin = 4.0 if via_ocr else 12.0
+    if align == 2:
+        x1 = min(page_rect.width - margin, rect.x1 + pad_x)
+        x0 = max(margin, min(rect.x0 - pad_x, x1 - needed_width - extra))
+    elif align == 1:
+        mid_x = (rect.x0 + rect.x1) / 2.0
+        half = max((rect.width / 2.0) + pad_x, (needed_width + extra) / 2.0)
+        x0 = max(margin, mid_x - half)
+        x1 = min(page_rect.width - margin, mid_x + half)
+    else:
+        x0 = max(margin, rect.x0 - 1.0)
+        x1 = min(page_rect.width - margin, max(rect.x1 + pad_x, x0 + needed_width + extra))
+    if via_ocr:
+        box_h = max(rect.height + 2.0, fontsize * 1.35)
+        mid_y = (rect.y0 + rect.y1) / 2.0
+        y0 = max(0.0, mid_y - box_h / 2.0)
+        return pymupdf.Rect(x0, y0, x1, y0 + box_h)
+    box_h = max(rect.height + 4.0, fontsize * 1.45)
+    return pymupdf.Rect(x0, rect.y0 - 1.0, x1, rect.y0 - 1.0 + box_h)
+
+
 @operation("remove_text")
 def remove_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     target = (op.get("target_text") or "").strip()
@@ -116,13 +200,15 @@ def remove_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     padding = float(op.get("padding", 2.0))
     fill = parse_color(op.get("fill"), (1.0, 1.0, 1.0))
     language = op.get("ocr_language") or context.get("ocr_language", "eng")
+    ocr_sidecar = context.get("ocr_sidecar") or {}
     pages = _page_numbers(op, doc.page_count)
     results = []
 
     for number in pages:
         page = doc[number - 1]
         found = locate_text(page, target, mode=mode, padding=padding, language=language,
-                            preprocess=context.get("ocr_preprocess"))
+                            preprocess=context.get("ocr_preprocess"),
+                            precomputed_lines=ocr_sidecar.get(number))
         if not found["rects"]:
             results.append({
                 "page": number, "removed": 0, "source": found["source"],
@@ -130,7 +216,9 @@ def remove_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
             })
             continue
         rects = _rect_list(found["rects"])
-        pixel = _is_scanned(page) or found["source"] == "ocr" or bool(op.get("pixel_redaction", False))
+        pixel = (_is_scanned(page)
+                 or found["source"] in ("ocr", "ocr_sidecar")
+                 or bool(op.get("pixel_redaction", False)))
         redact_rects(page, rects, fill=fill, pixel_redaction=pixel)
         if pixel:
             context["rewrote_images"] = True
@@ -176,7 +264,7 @@ def redact_region(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     }
 
 
-@operation("replace_text", requires_text=True)
+@operation("replace_text", requires_text=False)
 def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     target = (op.get("target_text") or "").strip()
     replacement = op.get("replacement_text", "")
@@ -184,44 +272,96 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
         raise EngineError("replace_text requires 'target_text'", "invalid_operation")
     pages = _page_numbers(op, doc.page_count)
     align = int(op.get("align", 0))
+    ocr_language = context.get("ocr_language", "eng")
+    ocr_sidecar = context.get("ocr_sidecar") or {}
+    explicit_fill = parse_color(op.get("fill"), (1.0, 1.0, 1.0)) if op.get("fill") else None
+    explicit_color = parse_color(op.get("text_color"), (0.0, 0.0, 0.0)) if op.get("text_color") else None
+    explicit_size = float(op["font_size"]) if op.get("font_size") else None
     results = []
 
     for number in pages:
         page = doc[number - 1]
-        if not page.get_text("text").strip():
-            results.append({"page": number, "replaced": 0,
-                            "warning": "Page has no text layer; use remove_text + add_text",
-                            "page_has_text": False})
-            continue
-
-        attributes = _find_span_attributes(page, target)
-        found = locate_text(page, target, mode=op.get("match", "exact"),
-                            padding=float(op.get("padding", 0.5)))
+        has_native_text = bool(page.get_text("text").strip())
+        padding = float(op.get("padding", 0.5 if has_native_text else 1.5))
+        precomputed = ocr_sidecar.get(number)
+        found = locate_text(
+            page,
+            target,
+            mode=op.get("match", "exact"),
+            padding=padding,
+            language=ocr_language,
+            preprocess=context.get("ocr_preprocess"),
+            precomputed_lines=precomputed,
+            prefer_span=True,
+        )
         rects = _rect_list(found["rects"])
         if not rects:
-            results.append({"page": number, "replaced": 0, "warning": "Target text not found"})
+            warning = (
+                "Page has no text layer and no OCR data is available"
+                if (not has_native_text and not found.get("ocr_available", False))
+                else "Target text not found"
+            )
+            results.append({"page": number, "replaced": 0, "source": found["source"], "warning": warning})
             continue
 
-        fill = parse_color(op.get("fill"), (1.0, 1.0, 1.0))
-        for rect in rects:
-            page.add_redact_annot(rect, fill=fill)
-        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+        via_ocr = found["source"] in ("ocr", "ocr_sidecar") or not has_native_text
+        attributes = {} if via_ocr else _find_span_attributes(page, target)
+        sampled = [_sample_region_colors(page, rect) if via_ocr else ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+                   for rect in rects]
 
-        fontsize = float(op.get("font_size") or attributes.get("size") or 10.0)
-        color = parse_color(op.get("text_color"), attributes.get("color", (0.0, 0.0, 0.0)))
+        for rect, (bg, _) in zip(rects, sampled):
+            rect_fill = explicit_fill if explicit_fill is not None else bg
+            page.add_redact_annot(rect, fill=rect_fill)
+        redact_mode = pymupdf.PDF_REDACT_IMAGE_PIXELS if via_ocr else pymupdf.PDF_REDACT_IMAGE_NONE
+        page.apply_redactions(images=redact_mode)
+        if via_ocr:
+            context["rewrote_images"] = True
+
         fontname = _normalize_font(op.get("font") or attributes.get("font"))
+        last_fontsize = explicit_size or float(attributes.get("size") or 10.0)
         overflows = 0
-        for rect in rects:
+        for rect, (_, fg) in zip(rects, sampled):
+            if explicit_size is not None:
+                fontsize = explicit_size
+            elif via_ocr:
+                unpadded_h = max(4.0, rect.height - 2.0 * padding)
+                fontsize = round(min(48.0, max(6.0, unpadded_h * 0.88)), 1)
+            else:
+                fontsize = float(attributes.get("size") or 10.0)
+
             needed_width = pymupdf.get_text_length(replacement, fontname=fontname, fontsize=fontsize)
-            max_x1 = min(page.rect.width - 12, max(rect.x1 + 4, rect.x0 + needed_width + 6))
-            box_h = max(rect.height + 4, fontsize * 1.45)
-            box = pymupdf.Rect(rect.x0 - 1, rect.y0 - 1, max_x1, rect.y0 - 1 + box_h)
+            if via_ocr and explicit_size is None and needed_width > rect.width + 2.0:
+                ratio = max(0.72, (rect.width + 1.5) / max(1.0, needed_width))
+                fontsize = round(max(5.5, fontsize * ratio), 1)
+                needed_width = pymupdf.get_text_length(replacement, fontname=fontname, fontsize=fontsize)
+
+            color = explicit_color if explicit_color is not None else (
+                fg if via_ocr else attributes.get("color", (0.0, 0.0, 0.0))
+            )
+            box = _aligned_textbox(page.rect, rect, needed_width, fontsize, align, via_ocr=via_ocr)
             remaining = page.insert_textbox(box, replacement, fontsize=fontsize, fontname=fontname,
                                             color=color, align=align)
+            if remaining < 0 and explicit_size is None and fontsize > 6.0:
+                shrunk = round(max(5.5, fontsize * 0.85), 1)
+                box = _aligned_textbox(page.rect, rect,
+                                       pymupdf.get_text_length(replacement, fontname=fontname, fontsize=shrunk),
+                                       shrunk, align, via_ocr=via_ocr)
+                remaining = page.insert_textbox(box, replacement, fontsize=shrunk, fontname=fontname,
+                                                color=color, align=align)
+                fontsize = shrunk
             if remaining < 0:
                 overflows += 1
+            last_fontsize = fontsize
+
         context["mutated"] = True
-        entry = {"page": number, "replaced": len(rects), "font": fontname, "font_size": fontsize}
+        entry = {
+            "page": number,
+            "replaced": len(rects),
+            "font": fontname,
+            "font_size": last_fontsize,
+            "source": found["source"],
+            "pixel_redaction": via_ocr,
+        }
         if overflows:
             entry["warning"] = f"{overflows} replacement box(es) clipped; adjust font_size"
         results.append(entry)
@@ -396,12 +536,14 @@ def add_annotation(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     target = (op.get("target_text") or "").strip()
     note = op.get("note", "")
     added = 0
+    ocr_sidecar = context.get("ocr_sidecar") or {}
     for number in pages:
         page = doc[number - 1]
         rects = _rect_list([op["bbox"]]) if op.get("bbox") else []
         if not rects and target:
             found = locate_text(page, target, mode=op.get("match", "exact"),
-                                language=context.get("ocr_language", "eng"))
+                                language=context.get("ocr_language", "eng"),
+                                precomputed_lines=ocr_sidecar.get(number))
             rects = _rect_list(found["rects"])
         for rect in rects:
             if kind == "highlight":
@@ -883,11 +1025,11 @@ REGISTRY_METADATA = {
         "verification": "Confirm underlying content/pixels are permanently removed in bbox.",
     },
     "replace_text": {
-        "mutating": True, "requires_text_layer": True,
+        "mutating": True, "requires_text_layer": False,
         "params": ["page", "target_text", "replacement_text", "match", "font", "font_size", "text_color", "fill", "align"],
         "required_params": ["page", "target_text", "replacement_text"],
         "required_dependencies": ["pymupdf"],
-        "supported_pdf_types": ["text", "hybrid"],
+        "supported_pdf_types": ["text", "hybrid", "scanned"],
         "verification": "Confirm target text is absent and replacement text is present without clipping.",
     },
     "add_text": {

@@ -111,6 +111,8 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
             "items": {"type": "object", "required": ["type"]},
         },
         "warnings": {"type": "array", "items": {"type": "string"}},
+        "limitations": {"type": "array", "items": {"type": "string"}},
+        "notes": {"type": "array", "items": {"type": "string"}},
         "requires_review": {"type": "boolean"},
         "validation_required": {"type": "boolean"},
     },
@@ -133,6 +135,8 @@ try:
         summary: str = ""
         operations: list[_OperationEnvelope] = Field(min_length=1, max_length=60)
         warnings: list[str] = Field(default_factory=list)
+        limitations: list[str] = Field(default_factory=list)
+        notes: list[str] = Field(default_factory=list)
         requires_review: bool | None = None
         validation_required: bool | None = None
 
@@ -313,6 +317,8 @@ def validate_plan_payload(payload: dict, page_count: int | None = None,
                 "summary": str(payload.get("summary") or ""),
                 "operations": raw_ops,
                 "warnings": payload.get("warnings") or [],
+                "limitations": payload.get("limitations") or [],
+                "notes": payload.get("notes") or [],
                 "requires_review": payload.get("requires_review"),
                 "validation_required": payload.get("validation_required"),
             })

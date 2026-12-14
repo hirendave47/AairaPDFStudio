@@ -55,10 +55,10 @@ enum OperationCatalog {
             ]),
         OperationDefinition(
             type: "replace_text", title: "Replace text",
-            summary: "Replaces a string on text-layer pages, matching Base-14 font weight, size and colour.",
-            category: "Content", mutating: true, requiresTextLayer: true,
+            summary: "Replaces a string on text-layer or scanned pages, matching font/size on text pages or patching scanned pixels with sampled background colour.",
+            category: "Content", mutating: true, requiresTextLayer: false,
             requiredDependencies: ["pymupdf"],
-            supportedPDFTypes: ["text", "hybrid"],
+            supportedPDFTypes: ["text", "hybrid", "scanned"],
             verificationSummary: "Checks target text removed and replacement text present.",
             parameters: [
                 .init(name: "page", type: "pageSpec", required: true, description: "Page or pages"),
@@ -523,6 +523,8 @@ enum OperationCatalog {
                     "minItems": 1
                 ],
                 "warnings": ["type": "array", "items": ["type": "string"]],
+                "limitations": ["type": "array", "items": ["type": "string"]],
+                "notes": ["type": "array", "items": ["type": "string"]],
                 "validation_required": ["type": "boolean"],
                 "requires_review": ["type": "boolean"]
             ]

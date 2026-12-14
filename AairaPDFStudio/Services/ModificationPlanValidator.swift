@@ -15,7 +15,8 @@ enum ModificationPlanValidator {
                          document: PDFDocumentInfo,
                          ocrAvailable: Bool,
                          ocr: [Int: OCRPageResult] = [:],
-                         allowUserPaths: Bool = false) -> [PlanIssue] {
+                         allowUserPaths: Bool = false,
+                         instruction: String = "") -> [PlanIssue] {
         var issues: [PlanIssue] = []
 
         if plan.operations.isEmpty {
@@ -87,7 +88,75 @@ enum ModificationPlanValidator {
                 operationID: nil
             ))
         }
+
+        let scannedPageSet = Set(document.pages.filter { $0.classification == "scanned" }.map(\.number))
+        let touchesScannedReplace = plan.operations.contains { op in
+            guard op.type == "replace_text" else { return false }
+            return targetPages(op, pageCount: document.pageCount).contains { scannedPageSet.contains($0) }
+        }
+        if touchesScannedReplace {
+            issues.append(.init(
+                severity: .info,
+                message: "Replacing text on scanned pages erases matched pixels with the sampled background colour and draws standard PDF text. Check alignment and styling in Compare mode before exporting.",
+                operationID: nil
+            ))
+        }
+
+        if missingDeterministicCalculation(plan: plan, instruction: instruction) {
+            issues.append(.init(
+                severity: .warning,
+                message: "Your instruction asks to recalculate prices, taxes, or totals, but the plan omits recalculate_totals. Double-check any numbers because model arithmetic can be inaccurate.",
+                operationID: nil
+            ))
+        }
         return issues
+    }
+
+    /// Returns true when the user instruction clearly asks for price, tax, or total recalculation
+    /// while the proposed plan does not include a deterministic `recalculate_totals` step.
+    static func missingDeterministicCalculation(plan: ModificationPlan, instruction: String) -> Bool {
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if plan.operations.contains(where: { $0.type == "recalculate_totals" }) {
+            return false
+        }
+        let lowered = trimmed.lowercased()
+        func matches(_ pattern: String) -> Bool {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+                return false
+            }
+            let range = NSRange(lowered.startIndex..<lowered.endIndex, in: lowered)
+            return regex.firstMatch(in: lowered, range: range) != nil
+        }
+
+        // Allow explicit single literal string swaps (e.g. Replace "Total: 100" with "Total: 200").
+        if matches(#"^\s*(replace|change)\s+["“'‘][^"”'’]+["”'’]\s+(to|with)\s+["“'‘][^"”'’]+["”'’]\s*(on\s+(page\s+\d+|all\s+pages))?\.?\s*$"#) {
+            return false
+        }
+
+        let strongRecalc = #"\b(recalculate|recompute|re-calculate|re-compute|calculate\s+(the\s+)?(new\s+|updated\s+)?(total|totals|subtotal|tax|taxes|gst|cgst|sgst|igst|vat|amount)|according\s+to\s+(the\s+)?new\s+price)"#
+        if matches(strongRecalc) {
+            return true
+        }
+
+        if matches(#"\b(watermark|header|footer|stamp|bookmark|metadata|highlight|underline)\b"#)
+            && !matches(#"\b(subtotal|sub-total|grand\s+total|final\s+price)\b"#) {
+            return false
+        }
+
+        if matches(#"\b(add|apply|update|adjust|change|revis\w*|comput\w*|includ\w*|with)\s+(both\s+|all\s+|the\s+|updated\s+|new\s+)?(\d+(?:\.\d+)?%\s+)?(gst|cgst|sgst|igst|vat|sales\s+tax)\b"#) {
+            return true
+        }
+        if matches(#"\b(gst|cgst|sgst|igst|vat)\b"#)
+            && matches(#"\b(price|prices|rate|rates|subtotal|grand\s+total|final\s+price|final\s+amount|total)\b"#)
+            && matches(#"\b(update|adjust|change|revis\w*|new|after|add|apply)\b"#) {
+            return true
+        }
+        if matches(#"\b(subtotal|sub-total|grand\s+total|final\s+price|final\s+amount|net\s+total|taxable\s+value)\b"#)
+            && matches(#"\b(update|adjust|change|revis\w*|sum|total\s+up|add\s+up|new\s+price|also)\b"#) {
+            return true
+        }
+        return false
     }
 
     private static func validateParameters(_ operation: PlanOperation,
@@ -367,6 +436,32 @@ enum ModificationPlanValidator {
                                                            ocr: ocr,
                                                            isAllPages: operation.pages == .string("all"),
                                                            operationID: id))
+            }
+            let missingOCR = document.pages.filter { pageInfo in
+                guard pages.contains(pageInfo.number), !pageInfo.hasText else { return false }
+                return ocr[pageInfo.number]?.lines.isEmpty ?? true
+            }
+            if !missingOCR.isEmpty && !ocrAvailable {
+                issues.append(.init(
+                    severity: .warning,
+                    message: "Pages \(missingOCR.map(\.number)) have no text layer and no OCR is available; replace_text may not locate the target text.",
+                    operationID: id
+                ))
+            }
+        }
+
+        if operation.type == "run_ocr" {
+            let highConfCached = pages.filter { number in
+                guard let result = ocr[number], !result.lines.isEmpty else { return false }
+                return result.averageConfidence >= 0.75
+            }
+            if !highConfCached.isEmpty {
+                let list = highConfCached.map(String.init).joined(separator: ", ")
+                issues.append(.init(
+                    severity: .warning,
+                    message: "High-confidence OCR is already cached for page(s) \(list). Uncheck run_ocr unless you specifically need a Tesseract JSON export.",
+                    operationID: id
+                ))
             }
         }
 

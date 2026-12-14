@@ -2,6 +2,84 @@ import AppKit
 import PDFKit
 import SwiftUI
 
+/// PDFView subclass that paints non-destructive target overlays for proposed plan operations.
+final class HighlightOverlayPDFView: PDFView {
+    private let lock = NSLock()
+    private nonisolated(unsafe) var highlightsByPage: [Int: [PDFTargetHighlight]] = [:]
+    private nonisolated(unsafe) var rawHighlights: [PDFTargetHighlight] = []
+    private nonisolated(unsafe) var activeOperationID: String?
+    private nonisolated(unsafe) var cachedScale: CGFloat = 1.0
+
+    nonisolated static func pdfPageRect(fromTopLeft rect: CGRect, on page: PDFPage) -> CGRect {
+        let displaySize = OCRService.displayPageSize(for: page)
+        let upright = CGRect(
+            x: rect.minX,
+            y: displaySize.height - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+        return upright.applying(page.transform(for: .mediaBox).inverted()).standardized
+    }
+
+    func updateHighlights(_ items: [PDFTargetHighlight], selectedID: String?) {
+        let scale = max(0.5, scaleFactor)
+        lock.lock()
+        let changed = (rawHighlights != items) || (activeOperationID != selectedID)
+        cachedScale = scale
+        if changed {
+            rawHighlights = items
+            activeOperationID = selectedID
+            highlightsByPage = Dictionary(grouping: items, by: \.page)
+        }
+        lock.unlock()
+
+        if changed {
+            needsDisplay = true
+            documentView?.needsDisplay = true
+        }
+    }
+
+    override func draw(_ page: PDFPage, to context: CGContext) {
+        super.draw(page, to: context)
+        guard let doc = page.document else { return }
+        let pageNumber = doc.index(for: page) + 1
+
+        lock.lock()
+        let items = highlightsByPage[pageNumber]
+        let focusedID = activeOperationID
+        let scale = cachedScale
+        lock.unlock()
+
+        guard let items, !items.isEmpty else { return }
+        let baseWidth = CGFloat(min(2.4, max(0.7, 1.35 / scale)))
+
+        context.saveGState()
+        for item in items {
+            let pageRect = item.isTopLeftSpace
+                ? Self.pdfPageRect(fromTopLeft: item.rect, on: page)
+                : item.rect.standardized
+            guard pageRect.width > 0.5, pageRect.height > 0.5 else { continue }
+            let isFocused = (item.operationID == focusedID)
+            let tint: NSColor
+            switch item.kind {
+            case .destructive: tint = .systemRed
+            case .annotation: tint = .systemOrange
+            case .edit: tint = .systemBlue
+            }
+            let drawRect = pageRect.insetBy(dx: -1.5, dy: -1.5)
+            let path = CGPath(roundedRect: drawRect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+            context.setFillColor(tint.withAlphaComponent(isFocused ? 0.26 : 0.12).cgColor)
+            context.addPath(path)
+            context.fillPath()
+            context.setStrokeColor(tint.withAlphaComponent(isFocused ? 0.95 : 0.62).cgColor)
+            context.setLineWidth(isFocused ? baseWidth * 1.65 : baseWidth)
+            context.addPath(path)
+            context.strokePath()
+        }
+        context.restoreGState()
+    }
+}
+
 /// Lightweight handle so toolbar controls can drive the AppKit PDFView instances.
 @MainActor
 final class PDFViewProxy: ObservableObject {
@@ -53,12 +131,16 @@ final class PDFViewProxy: ObservableObject {
         }
     }
 
-    func jump(toPage page: Int, rect: CGRect? = nil, zoom: Bool = false) {
+    func jump(toPage page: Int, rect: CGRect? = nil, isTopLeftSpace: Bool = false, zoom: Bool = false) {
         guard let view = primary, let document = view.document,
               page >= 1, page <= document.pageCount,
               let pdfPage = document.page(at: page - 1) else { return }
         if let rect {
-            view.go(to: PDFDestination(page: pdfPage, at: CGPoint(x: rect.midX, y: rect.midY)))
+            let pageRect = isTopLeftSpace
+                ? HighlightOverlayPDFView.pdfPageRect(fromTopLeft: rect, on: pdfPage)
+                : rect
+            let destinationPoint = CGPoint(x: max(0, pageRect.minX - 24), y: pageRect.maxY + 48)
+            view.go(to: PDFDestination(page: pdfPage, at: destinationPoint))
         } else {
             view.go(to: pdfPage)
         }
@@ -129,13 +211,15 @@ struct PDFKitView: NSViewRepresentable {
     var proxy: PDFViewProxy?
     var role: PDFViewProxyRole = .primary
     var showPageBreaks = true
+    var highlights: [PDFTargetHighlight] = []
+    var selectedOperationID: String?
 
     enum PDFViewProxyRole { case primary, secondary }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    func makeNSView(context: Context) -> PDFView {
-        let view = PDFView()
+    func makeNSView(context: Context) -> HighlightOverlayPDFView {
+        let view = HighlightOverlayPDFView()
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
@@ -143,6 +227,7 @@ struct PDFKitView: NSViewRepresentable {
         view.pageShadowsEnabled = false
         view.backgroundColor = .windowBackgroundColor
         view.document = document
+        view.updateHighlights(highlights, selectedID: selectedOperationID)
         NotificationCenter.default.addObserver(
             context.coordinator,
             selector: #selector(Coordinator.pageChanged(_:)),
@@ -153,11 +238,12 @@ struct PDFKitView: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ view: PDFView, context: Context) {
+    func updateNSView(_ view: HighlightOverlayPDFView, context: Context) {
         context.coordinator.parent = self
         if view.document !== document {
             view.document = document
         }
+        view.updateHighlights(highlights, selectedID: selectedOperationID)
         register(view)
         if let document, document.pageCount > 0,
            context.coordinator.lastReportedPage != currentPage {
@@ -182,7 +268,7 @@ struct PDFKitView: NSViewRepresentable {
         }
     }
 
-    static func dismantleNSView(_ nsView: PDFView, coordinator: Coordinator) {
+    static func dismantleNSView(_ nsView: HighlightOverlayPDFView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
         if let proxy = coordinator.parent.proxy {
             switch coordinator.parent.role {

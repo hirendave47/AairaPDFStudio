@@ -33,6 +33,7 @@ struct WorkspaceJob: Identifiable, Sendable {
     var outputURL: URL { directory.appendingPathComponent("modified.pdf") }
     var planURL: URL { directory.appendingPathComponent("plan.json") }
     var reportURL: URL { directory.appendingPathComponent("report.json") }
+    var ocrSidecarURL: URL { directory.appendingPathComponent("ocr-sidecar.json") }
     var previewDirectory: URL { directory.appendingPathComponent("previews", isDirectory: true) }
 }
 
@@ -100,6 +101,54 @@ actor WorkspaceManager {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(JSONValue.object(report))
         try data.write(to: job.reportURL, options: .atomic)
+    }
+
+    /// Encodes cached OCR results (upright top-left PDF point rectangles) into the compact
+    /// sidecar JSON schema read by Python's `ocr_engine.load_ocr_sidecar`.
+    nonisolated static func encodeOCRSidecarData(_ ocr: [Int: OCRPageResult]) throws -> Data {
+        var pages: [String: Any] = [:]
+        for (pageNumber, result) in ocr where !result.lines.isEmpty {
+            let encodedLines: [[String: Any]] = result.lines.map { line in
+                let rect = [
+                    round(line.rect.minX * 100) / 100,
+                    round(line.rect.minY * 100) / 100,
+                    round(line.rect.maxX * 100) / 100,
+                    round(line.rect.maxY * 100) / 100
+                ]
+                let encodedWords: [[String: Any]] = line.words.map { word in
+                    [
+                        "text": word.text,
+                        "rect": [
+                            round(word.rect.minX * 100) / 100,
+                            round(word.rect.minY * 100) / 100,
+                            round(word.rect.maxX * 100) / 100,
+                            round(word.rect.maxY * 100) / 100
+                        ],
+                        "confidence": round(word.confidence * 1000) / 1000
+                    ]
+                }
+                return [
+                    "text": line.text,
+                    "rect": rect,
+                    "confidence": round(line.confidence * 1000) / 1000,
+                    "words": encodedWords
+                ]
+            }
+            pages[String(pageNumber)] = [
+                "engine": result.engine,
+                "average_confidence": round(result.averageConfidence * 1000) / 1000,
+                "lines": encodedLines
+            ]
+        }
+        return try JSONSerialization.data(withJSONObject: ["pages": pages], options: [.sortedKeys])
+    }
+
+    @discardableResult
+    func writeOCRSidecar(_ ocr: [Int: OCRPageResult], to job: WorkspaceJob) throws -> URL? {
+        guard ocr.values.contains(where: { !$0.lines.isEmpty }) else { return nil }
+        let data = try Self.encodeOCRSidecarData(ocr)
+        try data.write(to: job.ocrSidecarURL, options: .atomic)
+        return job.ocrSidecarURL
     }
 
     // MARK: - SHA-256 inspection & OCR caches

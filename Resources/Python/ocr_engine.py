@@ -188,24 +188,180 @@ def _matches(text: str, target: str, mode: str) -> bool:
     return haystack == needle
 
 
+def load_ocr_sidecar(path: str) -> dict[int, list[dict]]:
+    """Load precomputed per-page OCR lines/words exported by the macOS app.
+
+    Expected JSON shape::
+        {"pages": {"1": {"lines": [{"text": str, "rect": [x0, y0, x1, y1], "words": [...]}]}}}
+    All rectangles use upright top-left PDF points matching PyMuPDF ``page.rect``.
+    """
+    import json
+    import math
+
+    def _valid_rect(raw) -> list[float] | None:
+        if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+            return None
+        try:
+            vals = [float(v) for v in raw]
+        except (TypeError, ValueError):
+            return None
+        if any(not math.isfinite(v) for v in vals) or vals[2] <= vals[0] or vals[3] <= vals[1]:
+            return None
+        return vals
+
+    with open(path, "r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    raw_pages = payload.get("pages") if isinstance(payload, dict) else None
+    if not isinstance(raw_pages, dict):
+        return {}
+
+    pages: dict[int, list[dict]] = {}
+    for page_key, page_data in raw_pages.items():
+        try:
+            page_num = int(page_key)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(page_data, dict):
+            continue
+        parsed_lines: list[dict] = []
+        for raw_line in page_data.get("lines") or []:
+            if not isinstance(raw_line, dict):
+                continue
+            text = str(raw_line.get("text") or "").strip()
+            rect = _valid_rect(raw_line.get("rect"))
+            if not text or rect is None:
+                continue
+            words: list[dict] = []
+            for raw_word in raw_line.get("words") or []:
+                if not isinstance(raw_word, dict):
+                    continue
+                wtext = str(raw_word.get("text") or "").strip()
+                wrect = _valid_rect(raw_word.get("rect"))
+                if not wtext or wrect is None:
+                    continue
+                words.append({
+                    "text": wtext,
+                    "rect": wrect,
+                    "confidence": float(raw_word.get("confidence") or 0.0),
+                })
+            parsed_lines.append({
+                "text": text,
+                "rect": rect,
+                "confidence": float(raw_line.get("confidence") or 0.0),
+                "words": words,
+            })
+        parsed_lines.sort(key=lambda item: (item["rect"][1], item["rect"][0]))
+        if parsed_lines:
+            pages[page_num] = parsed_lines
+    return pages
+
+
 def _exact_word_span_rects(line: dict, target: str) -> list[pymupdf.Rect]:
-    """Match an exact sequence of consecutive words inside an OCR line."""
+    """Match a sequence of consecutive words inside an OCR line.
+
+    Also tolerates formatted numeric/currency tokens split across adjacent OCR
+    word boxes (e.g. ``1,19,915.25`` segmented at punctuation).
+    """
     needle_tokens = normalize_whitespace(target).lower().split()
     words = line.get("words") or []
-    if not needle_tokens or len(words) < len(needle_tokens):
+    if not needle_tokens or not words:
         return []
     word_tokens = [normalize_whitespace(w["text"]).lower() for w in words]
     rects: list[pymupdf.Rect] = []
     span = len(needle_tokens)
-    for start in range(0, len(word_tokens) - span + 1):
-        if word_tokens[start:start + span] == needle_tokens:
-            group = words[start:start + span]
-            x0 = min(w["rect"][0] for w in group)
-            y0 = min(w["rect"][1] for w in group)
-            x1 = max(w["rect"][2] for w in group)
-            y1 = max(w["rect"][3] for w in group)
-            rects.append(pymupdf.Rect(x0, y0, x1, y1))
+    if len(words) >= span:
+        for start in range(0, len(word_tokens) - span + 1):
+            if word_tokens[start:start + span] == needle_tokens:
+                group = words[start:start + span]
+                x0 = min(w["rect"][0] for w in group)
+                y0 = min(w["rect"][1] for w in group)
+                x1 = max(w["rect"][2] for w in group)
+                y1 = max(w["rect"][3] for w in group)
+                rects.append(pymupdf.Rect(x0, y0, x1, y1))
+    if rects:
+        return rects
+
+    compact_needle = "".join(needle_tokens)
+    if not compact_needle:
+        return []
+    for start in range(len(words)):
+        combined = ""
+        group = []
+        for end in range(start, min(len(words), start + 12)):
+            combined += word_tokens[end]
+            group.append(words[end])
+            if combined == compact_needle:
+                x0 = min(w["rect"][0] for w in group)
+                y0 = min(w["rect"][1] for w in group)
+                x1 = max(w["rect"][2] for w in group)
+                y1 = max(w["rect"][3] for w in group)
+                rects.append(pymupdf.Rect(x0, y0, x1, y1))
+                break
+            if len(combined) >= len(compact_needle):
+                break
     return rects
+
+
+def _proportional_substring_rects(line: dict, target: str, require_boundaries: bool) -> list[pymupdf.Rect]:
+    text = line.get("text") or ""
+    if not text or not target:
+        return []
+    x0, y0, x1, y1 = line["rect"]
+    width = x1 - x0
+    total = len(text)
+    if width <= 0 or total <= 0:
+        return []
+    pattern = re.escape(target)
+    rects: list[pymupdf.Rect] = []
+    for match in re.finditer(pattern, text, re.IGNORECASE):
+        start, end = match.span()
+        if require_boundaries:
+            if start > 0 and text[start - 1].isalnum():
+                continue
+            if end < total and text[end].isalnum():
+                continue
+        rx0 = x0 + width * (start / total)
+        rx1 = x0 + width * (end / total)
+        if rx1 - rx0 >= 1.0:
+            rects.append(pymupdf.Rect(rx0, y0, rx1, y1))
+    return rects
+
+
+def _match_ocr_lines(lines: list[dict], target_text: str, mode: str,
+                     padding: float, prefer_span: bool = False) -> tuple[list[dict], list[pymupdf.Rect]]:
+    matched: list[dict] = []
+    expanded: list[pymupdf.Rect] = []
+    for line in lines:
+        if mode == "exact":
+            if _matches(line["text"], target_text, "exact"):
+                matched.append(line)
+                r = pymupdf.Rect(line["rect"])
+                expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
+                                             r.x1 + padding, r.y1 + padding))
+            else:
+                span_rects = _exact_word_span_rects(line, target_text)
+                if not span_rects:
+                    span_rects = _proportional_substring_rects(line, target_text, require_boundaries=True)
+                if span_rects:
+                    matched.append(line)
+                    for r in span_rects:
+                        expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
+                                                     r.x1 + padding, r.y1 + padding))
+        elif _matches(line["text"], target_text, mode):
+            matched.append(line)
+            if prefer_span and mode == "contains":
+                span_rects = _exact_word_span_rects(line, target_text)
+                if not span_rects:
+                    span_rects = _proportional_substring_rects(line, target_text, require_boundaries=False)
+                if span_rects:
+                    for r in span_rects:
+                        expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
+                                                     r.x1 + padding, r.y1 + padding))
+                    continue
+            r = pymupdf.Rect(line["rect"])
+            expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
+                                         r.x1 + padding, r.y1 + padding))
+    return matched, expanded
 
 
 def ocr_page_lines(page: pymupdf.Page, dpi: int = 300, psm: int = 6,
@@ -261,10 +417,12 @@ def ocr_page_lines(page: pymupdf.Page, dpi: int = 300, psm: int = 6,
 
 def locate_text(page: pymupdf.Page, target_text: str, mode: str = "exact",
                 padding: float = 2.0, dpi: int = 300, language: str = "eng",
-                clip: pymupdf.Rect | None = None, preprocess: dict | None = None) -> dict:
-    """Locate a text string on a page using native text first, OCR as fallback.
+                clip: pymupdf.Rect | None = None, preprocess: dict | None = None,
+                precomputed_lines: list[dict] | None = None,
+                prefer_span: bool = False) -> dict:
+    """Locate a text string on a page using native text, optional OCR sidecar, then Tesseract.
 
-    Returns ``{"rects": [...], "source": "native"|"ocr"|"none", "lines": [...]}``.
+    Returns ``{"rects": [...], "source": "native"|"ocr_sidecar"|"ocr"|"none", "lines": [...]}``.
     """
     rects: list[pymupdf.Rect] = []
     native_lines: list[dict] = []
@@ -290,31 +448,31 @@ def locate_text(page: pymupdf.Page, target_text: str, mode: str = "exact",
                                       for r in rects],
         }
 
+    if precomputed_lines:
+        matched, expanded = _match_ocr_lines(
+            precomputed_lines, target_text, mode=mode, padding=padding, prefer_span=prefer_span
+        )
+        if matched:
+            return {
+                "rects": [[round(v, 2) for v in r] for r in expanded],
+                "source": "ocr_sidecar",
+                "lines": matched,
+                "ocr_available": True,
+                "all_lines": [line["text"] for line in precomputed_lines][:400],
+            }
+
     if not ocr_available():
-        return {"rects": [], "source": "none", "lines": [], "ocr_available": False}
+        return {
+            "rects": [],
+            "source": "none",
+            "lines": [],
+            "ocr_available": bool(precomputed_lines),
+        }
 
     lines = ocr_page_lines(page, dpi=dpi, language=language, clip=clip, preprocess=preprocess)
-    matched: list[dict] = []
-    expanded: list[pymupdf.Rect] = []
-    for line in lines:
-        if mode == "exact":
-            if _matches(line["text"], target_text, "exact"):
-                matched.append(line)
-                r = pymupdf.Rect(line["rect"])
-                expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
-                                             r.x1 + padding, r.y1 + padding))
-            else:
-                span_rects = _exact_word_span_rects(line, target_text)
-                if span_rects:
-                    matched.append(line)
-                    for r in span_rects:
-                        expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
-                                                     r.x1 + padding, r.y1 + padding))
-        elif _matches(line["text"], target_text, mode):
-            matched.append(line)
-            r = pymupdf.Rect(line["rect"])
-            expanded.append(pymupdf.Rect(r.x0 - padding, r.y0 - padding,
-                                         r.x1 + padding, r.y1 + padding))
+    matched, expanded = _match_ocr_lines(
+        lines, target_text, mode=mode, padding=padding, prefer_span=prefer_span
+    )
     return {
         "rects": [[round(v, 2) for v in r] for r in expanded],
         "source": "ocr" if matched else "none",

@@ -26,6 +26,7 @@ actor PlanExecutionService {
                  sourceURL: URL,
                  job: WorkspaceJob,
                  pythonExecutable: String,
+                 ocrResults: [Int: OCRPageResult] = [:],
                  ocrLanguage: String = "eng",
                  ocrPreprocess: OCRPreprocessOptions = OCRPreprocessOptions(),
                  imageQuality: Int = 92,
@@ -60,6 +61,9 @@ actor PlanExecutionService {
         ]
         if let prep = ocrPreprocess.asJSONValue {
             args["ocr_preprocess"] = prep
+        }
+        if let sidecarURL = try? await WorkspaceManager.shared.writeOCRSidecar(ocrResults, to: job) {
+            args["ocr_sidecar"] = .string(sidecarURL.path)
         }
 
         let response = try await PythonBridge.shared.call(
