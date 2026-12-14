@@ -877,12 +877,16 @@ final class AppState: ObservableObject {
             )
 
             executionResult = result
-            modifiedDocument = PDFDocument(url: result.outputURL)
+            let preview = previewTarget(for: result, plan: combined)
+            modifiedDocument = PDFDocument(url: preview.url)
             validationReport = result.verification
-            viewerMode = .compare
+            viewerMode = preview.mode
             lastExportURL = result.outputURL
             appliedPlans = nextStack
             redoPlans = []
+            if let sidePDF = preview.sideOutput {
+                toastMessage = "Previewing \(sidePDF.lastPathComponent) — use Save… under Additional outputs to export"
+            }
 
             for operation in result.operations {
                 let level: LogLevel = operation.isWarning ? .warning : .success
@@ -1055,9 +1059,10 @@ final class AppState: ObservableObject {
                 compareDPI: settings.renderDPI
             )
             executionResult = result
-            modifiedDocument = PDFDocument(url: result.outputURL)
+            let preview = previewTarget(for: result, plan: combined)
+            modifiedDocument = PDFDocument(url: preview.url)
             validationReport = result.verification
-            viewerMode = .compare
+            viewerMode = preview.mode
             return true
         } catch is CancellationError {
             return false
@@ -1065,6 +1070,18 @@ final class AppState: ObservableObject {
             present(error: error)
             return false
         }
+    }
+
+    /// Opens the first generated side-output PDF directly when a plan contains only
+    /// non-mutating operations and leaves the base document visually unchanged.
+    private func previewTarget(for result: ExecutionResult, plan: ModificationPlan) -> (url: URL, mode: ViewerMode, sideOutput: URL?) {
+        let hasMutating = plan.operations.contains { OperationCatalog.definition(for: $0.type)?.mutating == true }
+        let hasVisualChanges = !(result.comparison?.changedPages.isEmpty ?? true)
+        if !hasMutating, !hasVisualChanges,
+           let sidePDF = result.sideOutputs.first(where: { $0.pathExtension.lowercased() == "pdf" }) {
+            return (sidePDF, .modified, sidePDF)
+        }
+        return (result.outputURL, .compare, nil)
     }
 
     // MARK: - Explanation
