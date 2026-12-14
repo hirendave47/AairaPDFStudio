@@ -244,7 +244,6 @@ final class AairaPDFStudioTests: XCTestCase {
         var config = AIConfig()
         config.baseURLString = "http://127.0.0.1:8000/v1"
         config.reasoningModel = "demo-model"
-        config.useStructuredOutput = false
 
         var calls = 0
         MockURLProtocol.handler = { request in
@@ -426,7 +425,6 @@ final class AairaPDFStudioTests: XCTestCase {
         var config = AIConfig()
         config.baseURLString = "http://127.0.0.1:8000/v1"
         config.reasoningModel = "demo-model"
-        config.useStructuredOutput = true
 
         var hadResponseFormat: [Bool] = []
         MockURLProtocol.handler = { request in
@@ -448,6 +446,8 @@ final class AairaPDFStudioTests: XCTestCase {
                 bodyData = Data()
             }
             let body = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            XCTAssertNil(body["temperature"])
+            XCTAssertNil(body["max_tokens"])
             hadResponseFormat.append(body["response_format"] != nil)
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             let content = hadResponseFormat.count == 1
@@ -480,7 +480,6 @@ final class AairaPDFStudioTests: XCTestCase {
         var config = AIConfig()
         config.baseURLString = "http://127.0.0.1:8000/v1"
         config.reasoningModel = "demo-model"
-        config.useStructuredOutput = false
 
         MockURLProtocol.handler = { request in
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!

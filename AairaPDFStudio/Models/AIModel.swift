@@ -40,12 +40,28 @@ struct AIConfig: Codable, Equatable, Sendable {
     var reasoningModel: String = ""
     var visionModel: String = ""
     var apiKey: String = ""
-    var contextLength: Int = 32768
-    var temperature: Double = 0.15
-    var maxTokens: Int = 4096
-    var timeout: Double = 180
-    var streamingEnabled: Bool = false
-    var useStructuredOutput: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case baseURLString, reasoningModel, visionModel, apiKey
+    }
+
+    init(baseURLString: String = "http://127.0.0.1:8000/v1",
+         reasoningModel: String = "",
+         visionModel: String = "",
+         apiKey: String = "") {
+        self.baseURLString = baseURLString
+        self.reasoningModel = reasoningModel
+        self.visionModel = visionModel
+        self.apiKey = apiKey
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        baseURLString = (try? c.decode(String.self, forKey: .baseURLString)) ?? "http://127.0.0.1:8000/v1"
+        reasoningModel = (try? c.decode(String.self, forKey: .reasoningModel)) ?? ""
+        visionModel = (try? c.decode(String.self, forKey: .visionModel)) ?? ""
+        apiKey = (try? c.decode(String.self, forKey: .apiKey)) ?? ""
+    }
 
     var baseURL: URL? {
         URL(string: baseURLString.trimmingCharacters(in: .whitespacesAndNewlines))

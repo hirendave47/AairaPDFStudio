@@ -100,9 +100,8 @@ Open the app, then in **Settings → AI**:
 2. Press **Test connection** — models are discovered dynamically from
    `GET /v1/models` (no model IDs are hardcoded).
 3. Pick a reasoning model. Optionally pick a vision model for low-confidence
-   scanned pages.
-4. Choose temperature (0.1–0.2 works well for planning), max tokens, context
-   window, and whether to enable streaming.
+   scanned pages. Sampling parameters such as temperature and output token
+   limits use the defaults configured by your model backend.
 
 ## Usage
 

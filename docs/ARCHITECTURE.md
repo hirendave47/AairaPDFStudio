@@ -35,7 +35,7 @@ SwiftUI UI  ──►  AppState (orchestration + tracked cancellation + multi-do
 | `Services/AppLogger.swift` | `os.Logger` wrapper with thread-safe `storeDocumentText` opt-in and redaction of bearer tokens, API keys, `/Users/<name>` paths, and sensitive JSON text keys |
 | `Services/OMLXClient.swift` | `GET /v1/models`, `POST /v1/chat/completions`, streaming, multimodal JPEG messages, global FIFO cancellation-safe `InferenceGate` actor, thinking-mode toggle with automatic retry fallback, and JSON recovery from `reasoning_content` |
 | `Services/AIPlanner.swift` | Builds context-budgeted prompt, attaches up to 2 low-confidence scanned pages (120 DPI JPEG) when a local vision model is configured (with fallback to the text model), extracts/decodes JSON, validates, retries once with findings, and implements read-only `analyzeDocument` |
-| `Services/PromptLibrary.swift` | Loads `Resources/Prompts/*.txt`, computes character budget from context length and `maxTokens`, and prioritizes pages matching query tokens or explicit page references across the document |
+| `Services/PromptLibrary.swift` | Loads `Resources/Prompts/*.txt`, computes character budget from the model's reported context length (defaulting to 32k when omitted), and prioritizes pages matching query tokens or explicit page references across the document |
 | `Services/ModificationPlanValidator.swift` | Rejects unknown operations, unknown keys, malformed/out-of-range pages, deleting all pages, invalid rectangles/margins/opacity/regex/parameters, and unauthorized `merge_documents` paths; warns on unresolved or ambiguous targets and low-confidence OCR |
 | `Services/PlanExecutionService.swift` | Sends the approved plan and safety limits to the engine, re-verifies that the source PDF SHA-256 is unchanged post-execution, runs visual comparison with overlay previews, and writes full `report.json` output |
 | `Services/PythonBridge.swift` | JSON-over-stdio transport using `~/Library/Application Support/AairaPDFStudio/python-env` by default (with automatic fallback to legacy `~/Library/Application Support/AIPDFEditor/python-env` and optional user override) |
@@ -53,16 +53,17 @@ pages, metadata, applied edit steps, retry inspection, memory readout),
 thumbnails and **Original / Modified / Compare / Diff** modes), and
 `AIEditorPanel` (instruction, **Analyze** output, plan review, low-confidence
 OCR confirmation alert, validation status with re-validate link,
-side outputs, progress, and logs). Settings is a separate scene exposing AI,
-streaming, custom Python virtual environment, OCR engine and preprocessing,
+side outputs, progress, and logs). Settings is a separate scene exposing AI
+endpoint/model selection, custom Python virtual environment, OCR engine and preprocessing,
 compression mode (`lossless` / `balanced`), working directory, safety limits,
 dependency status, and history clearing.
 
 ### Configuration
 
-`AIConfig` (in `Models/AIModel.swift`) holds base URL, user-selected model IDs
-(empty by default until discovered via `/v1/models`), temperature, token limit,
-context length, timeout, streaming flag, and structured-output toggle.
+`AIConfig` (in `Models/AIModel.swift`) holds only the base URL, optional API key
+(persisted in Keychain), and user-selected model IDs (empty by default until
+discovered via `/v1/models`). Generation parameters such as `temperature` and
+`max_tokens` are omitted from requests so the model backend's defaults apply.
 `SettingsStore` persists preferences in `UserDefaults`, synchronizes
 `AppLogger.storeDocumentText`, and stores any optional API key in the Keychain.
 The base URL is restricted to loopback/`.local` hosts while

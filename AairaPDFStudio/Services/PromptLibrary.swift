@@ -40,12 +40,15 @@ enum PromptLibrary {
     Use only registered operations and never write code, paths or guesses.
     """
 
-    /// Computes a safe document-context character budget from the configured model
-    /// context window and requested completion token cap (~3 characters per token
-    /// conservative estimate, reserving headroom for the system prompt and JSON schema).
-    static func characterBudget(contextLength: Int, maxTokens: Int) -> Int {
+    private static let fallbackContextLength = 32_768
+
+    /// Computes a safe document-context character budget from the model's reported
+    /// context window (falling back to 32k tokens when omitted by the backend).
+    static func characterBudget(contextLength: Int? = nil) -> Int {
+        let resolvedContext = (contextLength ?? 0) > 0 ? contextLength! : fallbackContextLength
         let overheadTokens = 2_800
-        let usableTokens = max(1_500, contextLength - max(512, maxTokens) - overheadTokens)
+        let responseHeadroom = min(8_192, max(2_048, resolvedContext / 8))
+        let usableTokens = max(1_500, resolvedContext - responseHeadroom - overheadTokens)
         return min(80_000, max(4_500, usableTokens * 3))
     }
 
@@ -208,10 +211,9 @@ enum PromptLibrary {
     static func planUserPrompt(instruction: String,
                                document: PDFDocumentInfo,
                                ocr: [Int: OCRPageResult],
-                               contextLength: Int = 32_768,
-                               maxTokens: Int = 4_096,
+                               contextLength: Int? = nil,
                                attachedVisionPages: [Int] = []) -> String {
-        let budget = characterBudget(contextLength: contextLength, maxTokens: maxTokens)
+        let budget = characterBudget(contextLength: contextLength)
         var visionNote = ""
         if !attachedVisionPages.isEmpty {
             let list = attachedVisionPages.map(String.init).joined(separator: ", ")
@@ -229,9 +231,8 @@ enum PromptLibrary {
 
     static func analyzeUserPrompt(document: PDFDocumentInfo,
                                   ocr: [Int: OCRPageResult],
-                                  contextLength: Int = 32_768,
-                                  maxTokens: Int = 4_096) -> String {
-        let budget = characterBudget(contextLength: contextLength, maxTokens: maxTokens)
+                                  contextLength: Int? = nil) -> String {
+        let budget = characterBudget(contextLength: contextLength)
         return """
         Analyze this PDF document concisely for the user. Cover document type, key extracted facts/totals \
         (only if visibly present), structural notes, and any caveats before editing.

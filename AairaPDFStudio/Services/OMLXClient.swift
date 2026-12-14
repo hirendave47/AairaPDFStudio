@@ -54,6 +54,7 @@ actor InferenceGate {
 
 /// Client for the locally hosted oMLX OpenAI-compatible server.
 actor OMLXClient {
+    private static let defaultTimeout: TimeInterval = 180
     private var config: AIConfig
     private let session: URLSession
     private let localOnly: Bool
@@ -65,8 +66,8 @@ actor OMLXClient {
             self.session = session
         } else {
             let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = config.timeout
-            configuration.timeoutIntervalForResource = config.timeout
+            configuration.timeoutIntervalForRequest = Self.defaultTimeout
+            configuration.timeoutIntervalForResource = Self.defaultTimeout
             configuration.waitsForConnectivity = false
             self.session = URLSession(configuration: configuration)
         }
@@ -104,7 +105,7 @@ actor OMLXClient {
     private func authorizedRequest(url: URL, timeout: TimeInterval? = nil) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.timeoutInterval = timeout ?? config.timeout
+        request.timeoutInterval = timeout ?? Self.defaultTimeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty {
@@ -155,8 +156,6 @@ actor OMLXClient {
 
     func chat(messages: [ChatMessage],
               jsonSchema: [String: Any]? = nil,
-              temperature: Double? = nil,
-              maxTokens: Int? = nil,
               model: String? = nil,
               disableThinking: Bool = true) async throws -> ChatResult {
         guard let url = chatURL else {
@@ -186,7 +185,7 @@ actor OMLXClient {
 
         let serializedMessages = messages.map { $0.toAPIDictionary() }
         var formats: [[String: Any]?] = [nil]
-        if let jsonSchema, config.useStructuredOutput {
+        if let jsonSchema {
             formats = [
                 ["type": "json_schema",
                  "json_schema": ["name": "modification_plan", "strict": false, "schema": jsonSchema]],
@@ -195,8 +194,6 @@ actor OMLXClient {
             ]
         }
 
-        let resolvedTemp = temperature ?? config.temperature
-        let resolvedMaxTokens = maxTokens ?? config.maxTokens
         let templateModes: [Bool] = disableThinking ? [true, false] : [false]
         let requestBase = authorizedRequest(url: url)
 
@@ -206,8 +203,6 @@ actor OMLXClient {
                 var body: [String: Any] = [
                     "model": modelName,
                     "messages": serializedMessages,
-                    "temperature": resolvedTemp,
-                    "max_tokens": resolvedMaxTokens,
                     "stream": false
                 ]
                 if disableThinkingMode {
@@ -307,7 +302,6 @@ actor OMLXClient {
     /// automatic retry without `chat_template_kwargs` if rejected.
     func streamChat(messages: [ChatMessage],
                     model: String? = nil,
-                    maxTokens: Int? = nil,
                     onDelta: @escaping @Sendable (String) -> Void) async throws -> ChatResult {
         guard let url = chatURL else {
             throw EngineFailure(code: "invalid_url",
@@ -322,8 +316,6 @@ actor OMLXClient {
         }
 
         let serializedMessages = messages.map { $0.toAPIDictionary() }
-        let temp = config.temperature
-        let limit = maxTokens ?? config.maxTokens
         let requestBase = authorizedRequest(url: url)
 
         var bodies: [(disableThinking: Bool, data: Data)] = []
@@ -331,8 +323,6 @@ actor OMLXClient {
             var body: [String: Any] = [
                 "model": modelName,
                 "messages": serializedMessages,
-                "temperature": temp,
-                "max_tokens": limit,
                 "stream": true
             ]
             if disableThinking {

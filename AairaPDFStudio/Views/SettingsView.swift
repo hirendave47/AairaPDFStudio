@@ -103,29 +103,7 @@ private struct AISettingsTab: View {
                     Text("\(model.contextLabel) · \(model.modelType ?? "unknown type")")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
-            }
-
-            Section("Generation") {
-                LabeledContent("Temperature") {
-                    HStack {
-                        Slider(value: aiBinding(\.temperature), in: 0...1, step: 0.05)
-                            .frame(width: 160)
-                        Text(String(format: "%.2f", state.settings.ai.temperature))
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 36)
-                    }
-                }
-                Stepper("Maximum output tokens: \(state.settings.ai.maxTokens)",
-                        value: aiBinding(\.maxTokens), in: 512...16384, step: 512)
-                Stepper("Context length: \(state.settings.ai.contextLength)",
-                        value: aiBinding(\.contextLength), in: 2048...131072, step: 2048)
-                Stepper("Request timeout: \(Int(state.settings.ai.timeout)) s",
-                        value: aiBinding(\.timeout), in: 30...900, step: 30)
-                Toggle("Stream explanations and document analysis",
-                       isOn: aiBinding(\.streamingEnabled))
-                Toggle("Request structured JSON output when supported",
-                       isOn: aiBinding(\.useStructuredOutput))
-                Text("Structured output is requested first, then a plain JSON response. Plans are always validated locally.")
+                Text("Temperature, output token limit, and other sampling parameters use the defaults configured by your model backend.")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }

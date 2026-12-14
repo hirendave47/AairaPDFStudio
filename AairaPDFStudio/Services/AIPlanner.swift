@@ -25,7 +25,9 @@ actor AIPlanner {
                       ocr: [Int: OCRPageResult],
                       ocrAvailable: Bool,
                       sourceURL: URL? = nil,
-                      maxImageMegapixels: Int = 100) async throws -> PlanOutcome {
+                      maxImageMegapixels: Int = 100,
+                      contextLength: Int? = nil,
+                      visionContextLength: Int? = nil) async throws -> PlanOutcome {
         let config = await client.currentConfig()
         let system = ChatMessage.system(PromptLibrary.systemPrompt())
         let schema = OperationCatalog.planJSONSchema()
@@ -56,16 +58,16 @@ actor AIPlanner {
             }
         }
 
+        var usedVision = !imageURLs.isEmpty
+        var activeModel: String? = usedVision ? visionModel : nil
+        let initialContext = usedVision ? (visionContextLength ?? contextLength) : contextLength
         let userText = PromptLibrary.planUserPrompt(
             instruction: instruction,
             document: document,
             ocr: ocr,
-            contextLength: config.contextLength,
-            maxTokens: config.maxTokens,
+            contextLength: initialContext,
             attachedVisionPages: attachedPages
         )
-        var usedVision = !imageURLs.isEmpty
-        var activeModel: String? = usedVision ? visionModel : nil
         var user = ChatMessage.user(userText, images: imageURLs)
 
         let first: ChatResult
@@ -73,8 +75,6 @@ actor AIPlanner {
             first = try await client.chat(
                 messages: [system, user],
                 jsonSchema: schema,
-                temperature: config.temperature,
-                maxTokens: config.maxTokens,
                 model: activeModel
             )
         } catch let failure as EngineFailure where usedVision && (failure.code == "vision_unsupported" || failure.code == "model_not_found") {
@@ -85,14 +85,11 @@ actor AIPlanner {
                 instruction: instruction,
                 document: document,
                 ocr: ocr,
-                contextLength: config.contextLength,
-                maxTokens: config.maxTokens
+                contextLength: contextLength
             ))
             first = try await client.chat(
                 messages: [system, user],
-                jsonSchema: schema,
-                temperature: config.temperature,
-                maxTokens: config.maxTokens
+                jsonSchema: schema
             )
         }
 
@@ -132,8 +129,6 @@ actor AIPlanner {
                 retryResult = try await client.chat(
                     messages: retryMessages,
                     jsonSchema: nil,
-                    temperature: min(config.temperature, 0.1),
-                    maxTokens: config.maxTokens,
                     model: activeModel
                 )
             } catch is CancellationError {
@@ -165,16 +160,13 @@ actor AIPlanner {
                     instruction: instruction,
                     document: document,
                     ocr: ocr,
-                    contextLength: config.contextLength,
-                    maxTokens: config.maxTokens
+                    contextLength: contextLength
                 ))
                 let textRetry: ChatResult
                 do {
                     textRetry = try await client.chat(
                         messages: [system, user],
                         jsonSchema: nil,
-                        temperature: min(config.temperature, 0.1),
-                        maxTokens: config.maxTokens,
                         model: nil
                     )
                 } catch is CancellationError {
@@ -208,8 +200,6 @@ actor AIPlanner {
             let second = try await client.chat(
                 messages: [system, user, .assistant(currentResult.content), .user(retryMessage)],
                 jsonSchema: (currentResult.usedStructuredOutput && hasSchemaMismatch) ? nil : schema,
-                temperature: min(config.temperature, 0.1),
-                maxTokens: config.maxTokens,
                 model: activeModel
             )
             attempts += 1
@@ -266,22 +256,21 @@ actor AIPlanner {
 
     func analyzeDocument(document: PDFDocumentInfo,
                          ocr: [Int: OCRPageResult],
-                         streaming: Bool,
+                         contextLength: Int? = nil,
+                         streaming: Bool = false,
                          onDelta: @escaping @Sendable (String) -> Void) async throws -> ChatResult {
-        let config = await client.currentConfig()
         let messages: [ChatMessage] = [
             .system(PromptLibrary.analyzeSystemPrompt()),
             .user(PromptLibrary.analyzeUserPrompt(
                 document: document,
                 ocr: ocr,
-                contextLength: config.contextLength,
-                maxTokens: config.maxTokens
+                contextLength: contextLength
             ))
         ]
         if streaming {
-            return try await client.streamChat(messages: messages, maxTokens: config.maxTokens, onDelta: onDelta)
+            return try await client.streamChat(messages: messages, onDelta: onDelta)
         }
-        let result = try await client.chat(messages: messages, temperature: config.temperature, maxTokens: config.maxTokens)
+        let result = try await client.chat(messages: messages)
         onDelta(result.content)
         return result
     }
@@ -302,9 +291,8 @@ actor AIPlanner {
 
     func explain(plan: ModificationPlan,
                  instruction: String,
-                 streaming: Bool = true,
+                 streaming: Bool = false,
                  onDelta: @escaping @Sendable (String) -> Void) async throws -> ChatResult {
-        let config = await client.currentConfig()
         let summary = plan.operations.map { operation in
             "\(operation.type): \(operation.targetSummary)"
         }.joined(separator: "\n")
@@ -317,9 +305,9 @@ actor AIPlanner {
         """)
         let messages: [ChatMessage] = [.system(PromptLibrary.explainSystemPrompt()), message]
         if streaming {
-            return try await client.streamChat(messages: messages, maxTokens: config.maxTokens, onDelta: onDelta)
+            return try await client.streamChat(messages: messages, onDelta: onDelta)
         }
-        let result = try await client.chat(messages: messages, temperature: config.temperature, maxTokens: config.maxTokens)
+        let result = try await client.chat(messages: messages)
         onDelta(result.content)
         return result
     }
@@ -383,7 +371,7 @@ actor AIPlanner {
         }
 
         let truncationPrefix = finishReason == "length"
-            ? "Response was truncated at the max_tokens limit (increase Max Tokens in Settings → AI). "
+            ? "Response was truncated at the backend's max_tokens limit (adjust the model limit in oMLX). "
             : ""
         let snippet = String(cleaned.prefix(700))
         let fullDetails = snippet.isEmpty

@@ -675,7 +675,9 @@ final class AppState: ObservableObject {
                 ocr: ocrResults,
                 ocrAvailable: true,
                 sourceURL: url,
-                maxImageMegapixels: settings.maxImageMegapixels
+                maxImageMegapixels: settings.maxImageMegapixels,
+                contextLength: reportedContextLength(for: settings.ai.reasoningModel),
+                visionContextLength: reportedContextLength(for: settings.ai.visionModel)
             )
 
             let proposed = outcome.plan
@@ -765,7 +767,7 @@ final class AppState: ObservableObject {
             let result = try await planner.analyzeDocument(
                 document: info,
                 ocr: ocrResults,
-                streaming: settings.ai.streamingEnabled
+                contextLength: reportedContextLength(for: settings.ai.reasoningModel)
             ) { [weak self] delta in
                 Task { @MainActor in self?.analysisText += delta }
             }
@@ -1102,8 +1104,7 @@ final class AppState: ObservableObject {
             let planner = AIPlanner(client: OMLXClient(config: settings.ai, localOnly: settings.localOnlyNetworking))
             _ = try await planner.explain(
                 plan: plan,
-                instruction: instruction,
-                streaming: settings.ai.streamingEnabled
+                instruction: instruction
             ) { [weak self] delta in
                 Task { @MainActor in self?.explainText += delta }
             }
@@ -1335,6 +1336,10 @@ final class AppState: ObservableObject {
         if let data = try? JSONEncoder().encode(recentDocuments) {
             UserDefaults.standard.set(data, forKey: "aaira.recentDocuments")
         }
+    }
+
+    private func reportedContextLength(for modelID: String) -> Int? {
+        aiModels.first(where: { $0.id == modelID })?.maxModelLen
     }
 }
 
