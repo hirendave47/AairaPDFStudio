@@ -128,7 +128,7 @@ final class AairaPDFStudioTests: XCTestCase {
         XCTAssertTrue(issues.contains { $0.severity == .error && $0.message.contains("unsupported parameter") })
     }
 
-    func testValidatorRejectsOutOfRangeMalformedDeleteAllAndRestrictedPDF() {
+    func testValidatorRejectsOutOfRangeMalformedAndDeleteAllWhileAllowingRestrictedPDF() {
         let doc = sampleDocument(pageCount: 2, restricted: false)
 
         var badRange = PlanOperation(id: "op-1", type: "rotate_pages")
@@ -159,7 +159,8 @@ final class AairaPDFStudioTests: XCTestCase {
             document: sampleDocument(pageCount: 2, restricted: true),
             ocrAvailable: true
         )
-        XCTAssertTrue(restrictedIssues.contains { $0.severity == .error && $0.message.contains("restricts modifications") })
+        // Permission-restricted PDFs are no longer blocked at plan-validation time.
+        XCTAssertFalse(restrictedIssues.contains { $0.severity == .error })
     }
 
     func testValidatorBlocksMergeFromAIPlanButAllowsUserInitiated() {
@@ -330,5 +331,175 @@ final class AairaPDFStudioTests: XCTestCase {
             }
         }
         XCTAssertFalse(seen.contains("merge_documents"))
+    }
+
+    func testDecodePlanHandlesThinkingTagsFencesTrailingCommasAndRawNewlines() throws {
+        let planner = AIPlanner(client: OMLXClient(config: AIConfig(), session: mockSession()))
+        let raw = """
+        <think>First check {"pages": "all"} so we do not miss DRAFT.</think>
+        Here is the draft note {ignore me} followed by the JSON:
+        ```json
+        {
+          "schema_version": 1.0,
+          "summary": "Update invoice
+        total",
+          "warnings": "Check stamp manually",
+          "operations": [
+            {
+              "id": 1,
+              "type": "replace_text",
+              "page": "all",
+              "target_text": 100,
+              "replacement_text": 250.5,
+              "align": "right",
+              "bbox": {"x0": 10, "y0": 20, "x1": 110, "y1": 40},
+              "unused_null": null,
+            },
+          ],
+        }
+        ```
+        """
+        let plan = try planner.decodePlan(from: raw)
+        XCTAssertEqual(plan.schemaVersion, "1")
+        XCTAssertEqual(plan.summary, "Update invoice\ntotal")
+        XCTAssertEqual(plan.warnings, ["Check stamp manually"])
+        let op = try XCTUnwrap(plan.operations.first)
+        XCTAssertEqual(op.id, "1")
+        XCTAssertNil(op.page)
+        XCTAssertEqual(op.pages, .string("all"))
+        XCTAssertEqual(op.targetText, "100")
+        XCTAssertEqual(op.replacementText, "250.5")
+        XCTAssertEqual(op.align, 2)
+        XCTAssertEqual(op.bbox, [10, 20, 110, 40])
+        XCTAssertEqual(op.unknownKeys, [])
+    }
+
+    func testDecodePlanFoldsPageSpecVariantsAndSupportsRecalculateTotalsFields() throws {
+        let planner = AIPlanner(client: OMLXClient(config: AIConfig(), session: mockSession()))
+        let raw = """
+        {
+          "summary": "Replace and recalc",
+          "operations": [
+            {"id": "op-1", "type": "replace_text", "page": "1", "target_text": "A", "replacement_text": "B"},
+            {"id": "op-2", "type": "replace_text", "page": "1-2", "target_text": "C", "replacement_text": "D"},
+            {"id": "op-3", "type": "replace_text", "page": [1, 2], "target_text": "E", "replacement_text": "F"},
+            {"id": "op-4", "type": "recalculate_totals", "lines": [{"qty": 2, "rate": 50}], "tax_mode": "exclusive", "expected_total": 118}
+          ]
+        }
+        """
+        let plan = try planner.decodePlan(from: raw)
+        XCTAssertEqual(plan.operations[0].page, 1)
+        XCTAssertNil(plan.operations[0].pages)
+        XCTAssertEqual(plan.operations[1].pages, .string("1-2"))
+        XCTAssertEqual(plan.operations[2].pages, .list([1, 2]))
+        XCTAssertEqual(plan.operations[3].taxMode, "exclusive")
+        XCTAssertEqual(plan.operations[3].lines?.count, 1)
+        XCTAssertEqual(plan.operations[3].expectedTotal, .int(118))
+        XCTAssertEqual(plan.operations[3].unknownKeys, [])
+    }
+
+    func testDecodePlanUnwrapsEnvelopesAndReportsLengthTruncation() throws {
+        let planner = AIPlanner(client: OMLXClient(config: AIConfig(), session: mockSession()))
+
+        let wrapped = #"{"modification_plan":{"summary":"Wrapped","operations":[{"id":"op-1","type":"rotate_pages","pages":"1","angle":"90"}]}}"#
+        let wrappedPlan = try planner.decodePlan(from: wrapped)
+        XCTAssertEqual(wrappedPlan.operations.first?.angle, 90)
+
+        let bareArray = #"[{"id":"op-1","type":"remove_text","pages":["1","2"],"target_text":"DRAFT"}]"#
+        let arrayPlan = try planner.decodePlan(from: bareArray)
+        XCTAssertEqual(arrayPlan.operations.first?.pages, .list([1, 2]))
+
+        let singleOp = #"{"id":"op-1","type":"remove_text","pages":1,"target_text":"DRAFT"}"#
+        let singlePlan = try planner.decodePlan(from: singleOp)
+        XCTAssertEqual(singlePlan.operations.count, 1)
+
+        do {
+            _ = try planner.decodePlan(from: #"{"summary":"Cut off","operations":[{"id":"op-1""#, finishReason: "length")
+            XCTFail("Expected invalid_plan failure")
+        } catch let failure as EngineFailure {
+            XCTAssertEqual(failure.code, "invalid_plan")
+            XCTAssertTrue(failure.details?.contains("max_tokens") == true)
+        }
+    }
+
+    func testGeneratePlanRetriesWithoutResponseFormatOnDecodeFailure() async throws {
+        var config = AIConfig()
+        config.baseURLString = "http://127.0.0.1:8000/v1"
+        config.reasoningModel = "demo-model"
+        config.useStructuredOutput = true
+
+        var hadResponseFormat: [Bool] = []
+        MockURLProtocol.handler = { request in
+            let bodyData: Data
+            if let direct = request.httpBody {
+                bodyData = direct
+            } else if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var collected = Data()
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count <= 0 { break }
+                    collected.append(buffer, count: count)
+                }
+                bodyData = collected
+            } else {
+                bodyData = Data()
+            }
+            let body = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            hadResponseFormat.append(body["response_format"] != nil)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let content = hadResponseFormat.count == 1
+                ? "not json at all"
+                : #"{"summary":"Removed","operations":[{"id":"op-1","type":"remove_text","pages":1,"target_text":"DRAFT"}]}"#
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "model": "demo-model",
+                "choices": [["message": ["content": content], "finish_reason": "stop"]]
+            ])
+            return (response, payload)
+        }
+
+        let client = OMLXClient(config: config, localOnly: true, session: mockSession())
+        let planner = AIPlanner(client: client)
+        let outcome = try await planner.generatePlan(
+            instruction: #"Remove "DRAFT" on page 1"#,
+            document: sampleDocument(),
+            ocr: [:],
+            ocrAvailable: true
+        )
+        XCTAssertEqual(hadResponseFormat, [true, false])
+        XCTAssertEqual(outcome.attempts, 2)
+        XCTAssertEqual(outcome.plan.operations.first?.targetText, "DRAFT")
+    }
+
+    func testOMLXClientSalvagesReasoningFieldWithBracesInStrings() async throws {
+        let tricky = #"Thinking: note {"brace":"}inside{"} done."#
+        XCTAssertEqual(OMLXClient.lastJSONObject(in: tricky), #"{"brace":"}inside{"}"#)
+
+        var config = AIConfig()
+        config.baseURLString = "http://127.0.0.1:8000/v1"
+        config.reasoningModel = "demo-model"
+        config.useStructuredOutput = false
+
+        MockURLProtocol.handler = { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "model": "demo-model",
+                "choices": [[
+                    "message": [
+                        "content": "",
+                        "reasoning": #"Plan is {"summary":"OK","operations":[{"id":"op-1","type":"remove_text","pages":1,"target_text":"}DRAFT{"}]}"#
+                    ],
+                    "finish_reason": "stop"
+                ]]
+            ])
+            return (response, payload)
+        }
+
+        let client = OMLXClient(config: config, localOnly: true, session: mockSession())
+        let result = try await client.chat(messages: [.user("plan")])
+        XCTAssertEqual(result.finishReason, "stop")
+        XCTAssertTrue(result.content.contains("}DRAFT{"))
     }
 }

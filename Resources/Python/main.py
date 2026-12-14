@@ -22,7 +22,7 @@ from common import (EngineError, MAX_PAGE_COUNT_DEFAULT, MAX_PDF_BYTES_DEFAULT,
                     check_disk_space, emit_progress, find_tool, log, resolve_pages,
                     sanitize_path, sha256_file, validate_pdf_size, write_json_response)
 from compare_pdf import compare_documents, render_pages
-from inspect_pdf import _permissions, _signature_info, inspect_document, text_pages
+from inspect_pdf import _signature_info, inspect_document, text_pages
 from ocr_engine import locate_text, ocr_available, ocr_page_text
 from operations import OPERATIONS, catalog, execute_operation
 from schemas import validate_plan_payload
@@ -123,15 +123,6 @@ def _execute(request: dict) -> dict:
             page_count=doc.page_count,
             allow_paths=allow_user_paths,
         )
-
-        # Refuse mutating operations when PDF encryption denies modification.
-        perms = _permissions(doc, str(source))
-        has_mutating = any(OPERATIONS.get(op.get("type", ""), {}).get("mutates", True) for op in operations)
-        if has_mutating and perms.get("encrypted") and not perms.get("can_modify", True):
-            raise EngineError(
-                "This PDF restricts modifications via encryption permissions; Aaira PDF Studio does not bypass PDF restrictions.",
-                "restricted_document",
-            )
 
         originally_signed = bool(_signature_info(doc, str(source)).get("signed"))
         original_sizes = {

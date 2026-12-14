@@ -101,4 +101,19 @@ struct ChatResult: Sendable {
     let usage: ChatUsage?
     let duration: Double
     let usedStructuredOutput: Bool
+    let finishReason: String?
+
+    init(content: String,
+         model: String,
+         usage: ChatUsage?,
+         duration: Double,
+         usedStructuredOutput: Bool,
+         finishReason: String? = nil) {
+        self.content = content
+        self.model = model
+        self.usage = usage
+        self.duration = duration
+        self.usedStructuredOutput = usedStructuredOutput
+        self.finishReason = finishReason
+    }
 }

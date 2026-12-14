@@ -68,10 +68,6 @@ enum PromptLibrary {
         if document.signatures.hasSignatureFields || document.signatures.signed {
             lines.append("Signature status: \(document.signatures.summary)")
         }
-        if document.modificationRestricted {
-            lines.append("Permissions: modification restricted by PDF encryption")
-        }
-
         lines.append("")
         lines.append("PAGE INVENTORY:")
         let inventoryLimit = min(document.pages.count, 100)
@@ -260,6 +256,25 @@ enum PromptLibrary {
         \(previousResponse.prefix(3000))
 
         Fix every error and return the complete corrected plan as JSON only.
+        Original instruction:
+        \(original.prefix(2000))
+        """
+    }
+
+    static func decodeRetryPrompt(original: String,
+                                  previousResponse: String,
+                                  reason: String) -> String {
+        return """
+        Your previous response could not be parsed as a valid modification plan JSON object.
+
+        Problem: \(reason.prefix(400))
+
+        Return ONLY a single raw JSON object (no markdown fences, no commentary, no thinking text) matching:
+        {"schema_version":"1.0","summary":"...","operations":[{"id":"op-1","type":"..."}],"warnings":[],"validation_required":true,"requires_review":true}
+
+        Previous response excerpt:
+        \(previousResponse.prefix(1500))
+
         Original instruction:
         \(original.prefix(2000))
         """

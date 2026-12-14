@@ -716,8 +716,11 @@ final class AppState: ObservableObject {
                 ), at: 0)
             }
 
+            let retryLabel: String? = outcome.attempts > 1
+                ? (outcome.attempts == 2 ? "retried once" : "retried \(outcome.attempts - 1) times")
+                : nil
             let suffix = [
-                outcome.attempts > 1 ? "retried once" : nil,
+                retryLabel,
                 outcome.usedVisionModel ? "vision-assisted" : nil
             ].compactMap { $0 }.joined(separator: ", ")
             log(.success, "Plan",
@@ -730,6 +733,9 @@ final class AppState: ObservableObject {
             // Cancelled intentionally by user.
         } catch {
             log(.error, "Plan", error.localizedDescription)
+            if let failure = error as? EngineFailure, let details = failure.details, !details.isEmpty {
+                log(.warning, "Plan", "Details: \(details)", containsDocumentText: true)
+            }
             present(error: error)
         }
     }
@@ -1246,7 +1252,15 @@ final class AppState: ObservableObject {
 
     func present(error: Error) {
         if error is CancellationError { return }
-        errorMessage = error.localizedDescription
+        if let failure = error as? EngineFailure,
+           let rawDetails = failure.details?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawDetails.isEmpty {
+            let safeDetails = AppLogger.sanitize(rawDetails, allowDocumentText: settings.storeDocumentTextInLogs)
+            let clipped = safeDetails.count > 600 ? String(safeDetails.prefix(600)) + "…" : safeDetails
+            errorMessage = "\(failure.message)\n\n\(clipped)"
+        } else {
+            errorMessage = error.localizedDescription
+        }
         showError = true
     }
 

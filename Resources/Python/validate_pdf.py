@@ -36,6 +36,7 @@ def validate_document(path: str | Path, expected: dict | None = None) -> dict:
     checks: list[dict] = []
 
     if not os.path.isfile(path_str):
+        _check(checks, "exists", "Output file exists", "fail", "File not found")
         return _finish("failed", path_str, None, None, 0, checks, {}, expected, started)
 
     size = os.path.getsize(path_str)

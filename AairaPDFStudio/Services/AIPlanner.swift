@@ -96,36 +96,126 @@ actor AIPlanner {
             )
         }
 
-        var plan = try decodePlan(from: first.content)
+        var currentResult = first
+        var attempts = 1
+        var raw = first.content
+        var duration = first.duration
+        var plan: ModificationPlan
+
+        do {
+            plan = try decodePlan(from: currentResult.content, finishReason: currentResult.finishReason)
+        } catch let firstFailure as EngineFailure {
+            AppLogger.log(
+                .warning,
+                category: "Planner",
+                message: "Initial plan decode failed; retrying with plain JSON output",
+                containsDocumentText: false
+            )
+            let hasParseableJSON = !JSONExtraction
+                .candidateStrings(from: currentResult.content, includeReasoningFallback: false)
+                .compactMap(JSONExtraction.parseJSONData)
+                .isEmpty
+            let retryMessages: [ChatMessage]
+            if (currentResult.usedStructuredOutput && !hasParseableJSON) || currentResult.finishReason == "length" {
+                retryMessages = [system, user]
+            } else {
+                let repairPrompt = PromptLibrary.decodeRetryPrompt(
+                    original: instruction,
+                    previousResponse: currentResult.content,
+                    reason: firstFailure.details ?? firstFailure.message
+                )
+                retryMessages = [system, user, .assistant(String(currentResult.content.prefix(2000))), .user(repairPrompt)]
+            }
+
+            let retryResult: ChatResult
+            do {
+                retryResult = try await client.chat(
+                    messages: retryMessages,
+                    jsonSchema: nil,
+                    temperature: min(config.temperature, 0.1),
+                    maxTokens: config.maxTokens,
+                    model: activeModel
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let retryFailure as EngineFailure where retryFailure.code == "empty_completion" {
+                throw firstFailure
+            }
+            attempts += 1
+            duration += retryResult.duration
+            raw = retryResult.content
+            currentResult = retryResult
+
+            do {
+                plan = try decodePlan(from: retryResult.content, finishReason: retryResult.finishReason)
+            } catch let secondFailure as EngineFailure {
+                let hasTextModel = !config.reasoningModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                guard usedVision, hasTextModel, (document.hasTextLayer || !ocr.isEmpty) else {
+                    throw secondFailure
+                }
+                AppLogger.log(
+                    .warning,
+                    category: "Planner",
+                    message: "Vision plan decode failed twice; retrying with text model",
+                    containsDocumentText: false
+                )
+                usedVision = false
+                activeModel = nil
+                user = ChatMessage.user(PromptLibrary.planUserPrompt(
+                    instruction: instruction,
+                    document: document,
+                    ocr: ocr,
+                    contextLength: config.contextLength,
+                    maxTokens: config.maxTokens
+                ))
+                let textRetry: ChatResult
+                do {
+                    textRetry = try await client.chat(
+                        messages: [system, user],
+                        jsonSchema: nil,
+                        temperature: min(config.temperature, 0.1),
+                        maxTokens: config.maxTokens,
+                        model: nil
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let textFailure as EngineFailure where textFailure.code == "empty_completion" {
+                    throw secondFailure
+                }
+                attempts += 1
+                duration += textRetry.duration
+                raw = textRetry.content
+                currentResult = textRetry
+                plan = try decodePlan(from: textRetry.content, finishReason: textRetry.finishReason)
+            }
+        }
+
         var issues = ModificationPlanValidator.validate(plan,
                                                         document: document,
                                                         ocrAvailable: ocrAvailable,
                                                         ocr: ocr)
-        var attempts = 1
-        var raw = first.content
-        var duration = first.duration
 
         let blocking = issues.filter { $0.severity == .error }
         if !blocking.isEmpty {
             let retryMessage = PromptLibrary.retryPrompt(
                 original: instruction,
-                previousResponse: first.content,
+                previousResponse: currentResult.content,
                 issues: blocking
             )
             let hasSchemaMismatch = blocking.contains {
                 $0.message.contains("unsupported parameter") || $0.message.contains("missing required parameter")
             }
             let second = try await client.chat(
-                messages: [system, user, .assistant(first.content), .user(retryMessage)],
-                jsonSchema: (first.usedStructuredOutput && hasSchemaMismatch) ? nil : schema,
+                messages: [system, user, .assistant(currentResult.content), .user(retryMessage)],
+                jsonSchema: (currentResult.usedStructuredOutput && hasSchemaMismatch) ? nil : schema,
                 temperature: min(config.temperature, 0.1),
                 maxTokens: config.maxTokens,
                 model: activeModel
             )
-            attempts = 2
+            attempts += 1
             duration += second.duration
             raw = second.content
-            if let repaired = try? decodePlan(from: second.content) {
+            if let repaired = try? decodePlan(from: second.content, finishReason: second.finishReason) {
                 let repairedIssues = ModificationPlanValidator.validate(repaired,
                                                                         document: document,
                                                                         ocrAvailable: ocrAvailable,
@@ -133,6 +223,7 @@ actor AIPlanner {
                 if repairedIssues.filter({ $0.severity == .error }).count <= blocking.count {
                     plan = repaired
                     issues = repairedIssues
+                    currentResult = second
                 }
             }
         }
@@ -164,9 +255,9 @@ actor AIPlanner {
         return PlanOutcome(
             plan: plan,
             rawResponse: raw,
-            model: first.model,
+            model: currentResult.model,
             duration: duration,
-            usage: first.usage,
+            usage: currentResult.usage,
             issues: issues,
             attempts: attempts,
             usedVisionModel: usedVision
@@ -235,30 +326,179 @@ actor AIPlanner {
 
     // MARK: - JSON extraction
 
-    nonisolated func decodePlan(from content: String) throws -> ModificationPlan {
-        let cleaned = Self.extractJSONObject(from: content)
-        guard let data = cleaned.data(using: .utf8) else {
-            throw EngineFailure(code: "invalid_plan",
-                                message: "The model response was not valid UTF-8.", details: nil)
-        }
+    nonisolated func decodePlan(from content: String, finishReason: String? = nil) throws -> ModificationPlan {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        do {
-            let plan = try decoder.decode(ModificationPlan.self, from: data)
-            return Self.normalize(plan)
-        } catch {
-            AppLogger.log(
-                .warning,
-                category: "Planner",
-                message: "Invalid plan JSON (\(error.localizedDescription)): \(cleaned.prefix(800))",
-                containsDocumentText: true
-            )
-            throw EngineFailure(
-                code: "invalid_plan",
-                message: "The model did not return a valid modification plan.",
-                details: AppLogger.sanitize(String(cleaned.prefix(900)),
-                                            allowDocumentText: AppLogger.storeDocumentText)
-            )
+
+        let primaryCandidates = JSONExtraction.candidateStrings(from: content, includeReasoningFallback: false)
+        var firstError: String?
+        var sawObjectWithoutOperations = false
+
+        func tryDecode(candidates: [String], strictPlanKey: Bool) -> ModificationPlan? {
+            for candidate in candidates {
+                guard let parsed = JSONExtraction.parseJSONData(candidate) else { continue }
+                guard let planData = Self.unwrapPlanData(from: parsed.object,
+                                                         rawData: parsed.data,
+                                                         strictPlanKey: strictPlanKey,
+                                                         isTopLevel: true) else {
+                    if !strictPlanKey, parsed.object is [String: Any] {
+                        sawObjectWithoutOperations = true
+                    }
+                    continue
+                }
+                do {
+                    let plan = try decoder.decode(ModificationPlan.self, from: planData)
+                    return Self.normalize(plan)
+                } catch {
+                    if firstError == nil {
+                        firstError = Self.describeDecodingError(error)
+                    }
+                }
+            }
+            return nil
+        }
+
+        if let plan = tryDecode(candidates: primaryCandidates, strictPlanKey: false) {
+            return plan
+        }
+
+        let primarySet = Set(primaryCandidates)
+        let reasoningCandidates = JSONExtraction
+            .candidateStrings(from: content, includeReasoningFallback: true)
+            .filter { !primarySet.contains($0) }
+        if let plan = tryDecode(candidates: reasoningCandidates, strictPlanKey: true) {
+            return plan
+        }
+
+        let cleaned = Self.extractJSONObject(from: content)
+        let baseReason: String
+        if let firstError {
+            baseReason = firstError
+        } else if sawObjectWithoutOperations {
+            baseReason = "JSON object is missing the required 'operations' array."
+        } else if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            baseReason = "The model returned an empty response."
+        } else {
+            baseReason = "No complete JSON object was found in the model output."
+        }
+
+        let truncationPrefix = finishReason == "length"
+            ? "Response was truncated at the max_tokens limit (increase Max Tokens in Settings → AI). "
+            : ""
+        let snippet = String(cleaned.prefix(700))
+        let fullDetails = snippet.isEmpty
+            ? "\(truncationPrefix)\(baseReason)"
+            : "\(truncationPrefix)\(baseReason)\n\nResponse excerpt: \(snippet)"
+        let sanitizedDetails = AppLogger.sanitize(fullDetails, allowDocumentText: AppLogger.storeDocumentText)
+
+        AppLogger.log(
+            .warning,
+            category: "Planner",
+            message: "Invalid plan JSON (\(truncationPrefix)\(baseReason)): \(cleaned.prefix(800))",
+            containsDocumentText: true
+        )
+        throw EngineFailure(
+            code: "invalid_plan",
+            message: "The model did not return a valid modification plan.",
+            details: sanitizedDetails
+        )
+    }
+
+    nonisolated private static let wrapperKeys = [
+        "plan", "modification_plan", "modificationPlan", "result", "response"
+    ]
+
+    nonisolated private static func unwrapPlanData(from object: Any,
+                                                   rawData: Data,
+                                                   strictPlanKey: Bool,
+                                                   isTopLevel: Bool,
+                                                   depth: Int = 0) -> Data? {
+        guard depth < 4 else { return nil }
+        if let dict = object as? [String: Any] {
+            if dict["operations"] is [Any] {
+                return isTopLevel ? rawData : (try? JSONSerialization.data(withJSONObject: dict))
+            }
+            if let singleOp = dict["operations"] as? [String: Any] {
+                var wrapped = dict
+                wrapped["operations"] = [singleOp]
+                return try? JSONSerialization.data(withJSONObject: wrapped)
+            }
+            for key in wrapperKeys {
+                guard let nested = dict[key] else { continue }
+                if let nestedString = nested as? String,
+                   let parsedNested = JSONExtraction.parseJSONData(nestedString),
+                   let unwrapped = unwrapPlanData(from: parsedNested.object,
+                                                  rawData: parsedNested.data,
+                                                  strictPlanKey: strictPlanKey,
+                                                  isTopLevel: true,
+                                                  depth: depth + 1) {
+                    return unwrapped
+                }
+                if let unwrapped = unwrapPlanData(from: nested,
+                                                  rawData: rawData,
+                                                  strictPlanKey: strictPlanKey,
+                                                  isTopLevel: false,
+                                                  depth: depth + 1) {
+                    return unwrapped
+                }
+            }
+            if !strictPlanKey,
+               let opType = dict["type"] as? String,
+               !opType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let summary = (dict["rationale"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let envelope: [String: Any] = [
+                    "summary": (summary?.isEmpty == false ? summary! : "Proposed changes"),
+                    "operations": [dict]
+                ]
+                return try? JSONSerialization.data(withJSONObject: envelope)
+            }
+            return nil
+        }
+        if !strictPlanKey,
+           let opDicts = object as? [[String: Any]],
+           !opDicts.isEmpty,
+           opDicts.allSatisfy({ ($0["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }) {
+            let envelope: [String: Any] = [
+                "summary": "Proposed changes",
+                "operations": opDicts
+            ]
+            return try? JSONSerialization.data(withJSONObject: envelope)
+        }
+        return nil
+    }
+
+    nonisolated private static func formatCodingPath(_ path: [CodingKey]) -> String {
+        guard !path.isEmpty else { return "root" }
+        var formatted = ""
+        for key in path {
+            if let index = key.intValue {
+                formatted += "[\(index)]"
+            } else {
+                formatted += formatted.isEmpty ? key.stringValue : ".\(key.stringValue)"
+            }
+        }
+        return formatted
+    }
+
+    nonisolated private static func describeDecodingError(_ error: Error) -> String {
+        guard let decodingError = error as? DecodingError else {
+            return error.localizedDescription
+        }
+        switch decodingError {
+        case .keyNotFound(let key, let context):
+            let path = formatCodingPath(context.codingPath + [key])
+            return "Missing required field '\(path)'."
+        case .typeMismatch(let expected, let context):
+            let path = formatCodingPath(context.codingPath)
+            return "Invalid type at '\(path)' (expected \(expected)): \(context.debugDescription)"
+        case .valueNotFound(let expected, let context):
+            let path = formatCodingPath(context.codingPath)
+            return "Missing value at '\(path)' (expected \(expected))."
+        case .dataCorrupted(let context):
+            let path = formatCodingPath(context.codingPath)
+            return "Invalid value at '\(path)': \(context.debugDescription)"
+        @unknown default:
+            return decodingError.localizedDescription
         }
     }
 
@@ -331,20 +571,8 @@ actor AIPlanner {
         return plan
     }
 
-    /// Tolerates code fences and prose around the JSON object.
+    /// Tolerates reasoning tags, code fences, trailing commas, and prose around the JSON payload.
     nonisolated static func extractJSONObject(from content: String) -> String {
-        var text = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("```") {
-            if let firstNewline = text.firstIndex(of: "\n") {
-                text = String(text[text.index(after: firstNewline)...])
-            }
-            if let fence = text.range(of: "```", options: .backwards) {
-                text = String(text[..<fence.lowerBound])
-            }
-        }
-        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}") else {
-            return text
-        }
-        return String(text[start...end])
+        JSONExtraction.extractPrimaryJSON(from: content)
     }
 }

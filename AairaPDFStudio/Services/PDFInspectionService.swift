@@ -101,9 +101,7 @@ actor PDFInspectionService {
         if resolvedInfo.signatures.signed || resolvedInfo.signatures.hasSignatureFields {
             warnings.append("This document contains digital signature fields. Modifying it will invalidate existing signatures.")
         }
-        if resolvedInfo.modificationRestricted {
-            warnings.append("This PDF restricts editing via encryption permissions. Mutating operations are disabled.")
-        } else if resolvedInfo.encrypted {
+        if resolvedInfo.encrypted {
             warnings.append("This document uses PDF encryption metadata; verify permissions before saving changes.")
         }
         if resolvedInfo.pageSizeMixed {

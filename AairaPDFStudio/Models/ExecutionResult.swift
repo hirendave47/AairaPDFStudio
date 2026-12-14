@@ -32,4 +32,5 @@ struct EngineFailure: LocalizedError, Sendable {
     let details: String?
 
     var errorDescription: String? { message }
+    var failureReason: String? { details }
 }

@@ -396,11 +396,25 @@ enum OperationCatalog {
     /// `files`) with explicit `required` fields prevents structured-output decoders from
     /// emitting unrelated catalog parameters or skipping mandatory keys like `target_text`.
     static func planJSONSchema() -> [String: Any] {
+        let pageSpecSchema: [String: Any] = [
+            "anyOf": [
+                ["type": "integer"],
+                ["type": "string"],
+                ["type": "array", "items": ["type": "integer"]]
+            ],
+            "description": "1-based page number, range string like \"1-3,5\", array of integers, or \"all\"."
+        ]
+        let numberOrStringSchema: [String: Any] = [
+            "anyOf": [
+                ["type": "number"],
+                ["type": "string"]
+            ]
+        ]
+
         let propertySchemas: [String: [String: Any]] = [
             "id": ["type": "string", "description": "Unique step id such as operation-001."],
-            "pages": ["type": ["integer", "string", "array"],
-                      "description": "1-based page number, range string like \"1-3,5\", or \"all\"."],
-            "page": ["type": "integer", "description": "Single 1-based page number."],
+            "pages": pageSpecSchema,
+            "page": pageSpecSchema,
             "target_text": ["type": "string",
                             "description": "Exact existing text copied verbatim from the document or user instruction."],
             "replacement_text": ["type": "string", "description": "New text replacing target_text."],
@@ -426,7 +440,8 @@ enum OperationCatalog {
                     "description": "Explicit CropBox [x0, y0, x1, y1] in PDF points."],
             "order": ["type": "array", "items": ["type": "integer"],
                       "description": "Permutation of all 1-based page numbers."],
-            "parts": ["type": "array", "description": "Explicit page groups for splitting."],
+            "parts": ["type": "array", "items": pageSpecSchema,
+                      "description": "Explicit page groups for splitting."],
             "every": ["type": "integer", "description": "Pages per split part."],
             "header": ["type": "string", "description": "Header text."],
             "footer": ["type": "string", "description": "Footer text."],
@@ -453,15 +468,17 @@ enum OperationCatalog {
             "dpi": ["type": "integer", "description": "OCR raster DPI."],
             "preprocess": ["type": "object", "description": "Optional scan cleanup flags."],
             "calculation": ["type": "object", "description": "Deterministic line-item calculation payload."],
-            "items": ["type": "array", "description": "Line items for deterministic calculation."],
-            "lines": ["type": "array", "description": "Alternate line-item list for deterministic calculation."],
+            "items": ["type": "array", "items": ["type": "object"],
+                      "description": "Line items for deterministic calculation."],
+            "lines": ["type": "array", "items": ["type": "object"],
+                      "description": "Alternate line-item list for deterministic calculation."],
             "tax_mode": ["type": "string", "enum": ["cgst_sgst", "igst", "vat", "none"]],
             "rounding": ["type": "string", "enum": ["line", "total"]],
             "rounding_mode": ["type": "string"],
-            "round_off": ["type": ["number", "string"]],
-            "round_to": ["type": ["number", "string"]],
-            "expected_total": ["type": ["number", "string"]],
-            "amount": ["type": ["number", "string"]],
+            "round_off": numberOrStringSchema,
+            "round_to": numberOrStringSchema,
+            "expected_total": numberOrStringSchema,
+            "amount": numberOrStringSchema,
             "currency": ["type": "string"],
             "system": ["type": "string", "enum": ["indian", "international"]],
             "requires_review": ["type": "boolean"],

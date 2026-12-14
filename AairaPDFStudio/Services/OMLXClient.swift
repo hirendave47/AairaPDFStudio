@@ -223,6 +223,7 @@ actor OMLXClient {
 
         let sessionRef = session
         let immutableBodies = preparedBodies
+        let wantsJSON = jsonSchema != nil
         return try await InferenceGate.shared.withPermit {
             var lastError: Error?
             var skipThinkingMode = false
@@ -240,24 +241,31 @@ actor OMLXClient {
                     let (data, response) = try await Self.executeData(request, on: sessionRef)
                     try Self.validate(response: response, data: data)
                     let completion = try JSONDecoder().decode(ChatCompletion.self, from: data)
-                    let message = completion.choices.first?.message
-                    var content = (message?.content ?? "")
+                    let choice = completion.choices.first
+                    let message = choice?.message
+                    let rawContent = (message?.textContent ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if content.isEmpty,
-                       let reasoning = message?.reasoningContent,
-                       let salvaged = Self.lastJSONObject(in: reasoning) {
+                    let strippedContent = JSONExtraction.stripReasoningTags(rawContent)
+                    var content = strippedContent.isEmpty ? rawContent : strippedContent
+                    let needsReasoningSalvage = strippedContent.isEmpty
+                        || (wantsJSON && JSONExtraction.preferredJSONObject(in: strippedContent, requirePlanKey: false) == nil)
+                    if needsReasoningSalvage,
+                       let reasoning = message?.anyReasoning,
+                       let salvaged = JSONExtraction.preferredJSONObject(in: reasoning, requirePlanKey: false) {
                         content = salvaged
                     }
                     guard !content.isEmpty else {
+                        let reasonDetail = choice?.finishReason.map { "finish_reason: \($0)" }
                         throw EngineFailure(code: "empty_completion",
                                             message: "The model returned an empty response.",
-                                            details: nil)
+                                            details: reasonDetail)
                     }
                     return ChatResult(content: content,
                                       model: completion.model ?? modelName,
                                       usage: completion.usage,
                                       duration: Date().timeIntervalSince(start),
-                                      usedStructuredOutput: entry.hasFormat)
+                                      usedStructuredOutput: entry.hasFormat,
+                                      finishReason: choice?.finishReason)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -267,6 +275,14 @@ actor OMLXClient {
                     case "unsupported_parameter":
                         if entry.disableThinking {
                             skipThinkingMode = true
+                            continue
+                        }
+                        if entry.hasFormat {
+                            continue
+                        }
+                        throw error
+                    case "empty_completion":
+                        if entry.hasFormat {
                             continue
                         }
                         throw error
@@ -282,31 +298,9 @@ actor OMLXClient {
         }
     }
 
-    /// Extracts the last balanced `{...}` object from free-form text.
+    /// Extracts the last balanced `{...}` object from free-form text (string- and escape-aware).
     static func lastJSONObject(in text: String) -> String? {
-        let chars = Array(text)
-        var end = chars.count - 1
-        while end >= 0 {
-            if chars[end] == "}" {
-                var depth = 0
-                var start = end
-                while start >= 0 {
-                    if chars[start] == "}" {
-                        depth += 1
-                    } else if chars[start] == "{" {
-                        depth -= 1
-                        if depth == 0 { break }
-                    }
-                    start -= 1
-                }
-                if depth == 0, start >= 0 {
-                    let candidate = String(chars[start...end])
-                    if candidate.contains(":") { return candidate }
-                }
-            }
-            end -= 1
-        }
-        return nil
+        JSONExtraction.lastJSONObject(in: text)
     }
 
     /// Streaming chat used for readable explanations (server-sent events), with
@@ -389,7 +383,7 @@ actor OMLXClient {
                     if payload == "[DONE]" { break }
                     guard let data = payload.data(using: .utf8),
                           let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data) else { continue }
-                    if let delta = chunk.choices.first?.delta.reasoningContent, !delta.isEmpty {
+                    if let delta = chunk.choices.first?.delta.anyReasoning, !delta.isEmpty {
                         reasoning += delta
                     }
                     if let delta = chunk.choices.first?.delta.content, !delta.isEmpty {
@@ -460,10 +454,14 @@ actor OMLXClient {
             struct Delta: Decodable {
                 let content: String?
                 let reasoningContent: String?
+                let reasoning: String?
+
+                var anyReasoning: String? { reasoningContent ?? reasoning }
 
                 enum CodingKeys: String, CodingKey {
                     case content
                     case reasoningContent = "reasoning_content"
+                    case reasoning
                 }
             }
             let delta: Delta
@@ -473,16 +471,58 @@ actor OMLXClient {
 
     private struct ChatCompletion: Decodable {
         struct Choice: Decodable {
+            struct ContentPart: Decodable {
+                let type: String?
+                let text: String?
+            }
+
             struct Message: Decodable {
                 let content: String?
                 let reasoningContent: String?
+                let reasoning: String?
+
+                var anyReasoning: String? { reasoningContent ?? reasoning }
+                var textContent: String { content ?? "" }
 
                 enum CodingKeys: String, CodingKey {
                     case content
                     case reasoningContent = "reasoning_content"
+                    case reasoning
+                }
+
+                init(from decoder: Decoder) throws {
+                    let container = try decoder.container(keyedBy: CodingKeys.self)
+                    var partReasoning: String?
+                    if let text = try? container.decode(String.self, forKey: .content) {
+                        content = text
+                    } else if let parts = try? container.decode([ContentPart].self, forKey: .content) {
+                        var visible: [String] = []
+                        var hidden: [String] = []
+                        for part in parts {
+                            guard let text = part.text, !text.isEmpty else { continue }
+                            if let type = part.type?.lowercased(),
+                               type.contains("reason") || type.contains("think") {
+                                hidden.append(text)
+                            } else {
+                                visible.append(text)
+                            }
+                        }
+                        content = visible.isEmpty ? nil : visible.joined()
+                        partReasoning = hidden.isEmpty ? nil : hidden.joined()
+                    } else {
+                        content = nil
+                    }
+                    reasoningContent = try? container.decode(String.self, forKey: .reasoningContent)
+                    reasoning = (try? container.decode(String.self, forKey: .reasoning)) ?? partReasoning
                 }
             }
             let message: Message
+            let finishReason: String?
+
+            enum CodingKeys: String, CodingKey {
+                case message
+                case finishReason = "finish_reason"
+            }
         }
         let model: String?
         let choices: [Choice]
@@ -510,6 +550,14 @@ actor OMLXClient {
                 )
             }
             if http.statusCode == 400 || http.statusCode == 422 {
+                if lowered.contains("response_format") || lowered.contains("json_schema")
+                    || lowered.contains("structured") {
+                    throw EngineFailure(
+                        code: "server_error",
+                        message: "oMLX rejected the structured output format (HTTP \(http.statusCode)).",
+                        details: detail
+                    )
+                }
                 if lowered.contains("chat_template_kwargs") || lowered.contains("enable_thinking")
                     || lowered.contains("extra fields") || lowered.contains("unknown field") {
                     throw EngineFailure(

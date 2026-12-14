@@ -26,7 +26,6 @@ enum ModificationPlanValidator {
         }
 
         var seenIDs = Set<String>()
-        var hasMutating = false
 
         for operation in plan.operations {
             let id = operation.id
@@ -51,10 +50,6 @@ enum ModificationPlanValidator {
                     operationID: id
                 ))
                 continue
-            }
-
-            if definition.mutating {
-                hasMutating = true
             }
 
             if let allowed = OperationCatalog.allowedFields(for: operation.type) {
@@ -85,25 +80,10 @@ enum ModificationPlanValidator {
                                                         ocr: ocr))
         }
 
-        if hasMutating && document.modificationRestricted {
-            issues.append(.init(
-                severity: .error,
-                message: "This PDF restricts modifications through encryption permissions. Aaira PDF Studio does not bypass PDF restrictions.",
-                operationID: nil
-            ))
-        }
-
         if plan.operations.contains(where: { $0.type == "remove_text" || $0.type == "redact_region" || $0.type == "delete_pages" }) {
             issues.append(.init(
                 severity: .info,
                 message: "The plan includes destructive edits. Review each targeted page before applying.",
-                operationID: nil
-            ))
-        }
-        if document.signatures.signed && hasMutating {
-            issues.append(.init(
-                severity: .warning,
-                message: "This document is digitally signed. Applying changes will invalidate the existing signature and a fresh authorisation will be required.",
                 operationID: nil
             ))
         }
@@ -388,13 +368,6 @@ enum ModificationPlanValidator {
                                                            isAllPages: operation.pages == .string("all"),
                                                            operationID: id))
             }
-            if document.signatures.signed {
-                issues.append(.init(
-                    severity: .warning,
-                    message: "Replacing values in a signed document requires a clearly marked revision and fresh authorisation.",
-                    operationID: id
-                ))
-            }
         }
 
         if operation.type == "fill_form" && document.formFields.isEmpty {
@@ -413,14 +386,6 @@ enum ModificationPlanValidator {
             ))
         }
 
-        if (operation.type == "add_watermark" || operation.type == "remove_text" || operation.type == "redact_region"),
-           document.signatures.signed {
-            issues.append(.init(
-                severity: .warning,
-                message: "Changing visible content on a signed record requires a transparent correction note.",
-                operationID: id
-            ))
-        }
         return issues
     }
 

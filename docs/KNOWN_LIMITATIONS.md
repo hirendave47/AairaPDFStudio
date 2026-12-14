@@ -75,8 +75,10 @@ limits you should know before relying on it.
 - The app does not provide fresh digital signatures. Materially changed official
   documents should be re-authorised through the proper process; the tool produces
   transparent drafts, not signed originals.
-- Encrypted or permission-restricted PDFs without modification rights are
-  refused for mutating operations; the app does not bypass encryption.
+- Permission-restricted PDFs (encryption flags that deny modification) are
+  processed like any other document; the flags are advisory and the app no
+  longer refuses mutating operations because of them. Password-encrypted PDFs
+  still cannot be opened or modified.
 
 ## Platform
 
