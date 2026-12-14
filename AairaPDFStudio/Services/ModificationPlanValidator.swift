@@ -556,13 +556,52 @@ enum ModificationPlanValidator {
             let clip = CGRect(x: bbox[0], y: bbox[1], width: max(1, bbox[2] - bbox[0]), height: max(1, bbox[3] - bbox[1]))
                 .insetBy(dx: -4, dy: -4)
             var scopedHits = 0
-            var hasOCRWordsInBox = false
+            var hasNormalizedMatchInBox = false
+            let isNumeric = target.rangeOfCharacter(from: .decimalDigits) != nil
+            func normOCR(_ s: String) -> String {
+                var out = s.lowercased()
+                    .replacingOccurrences(of: ",", with: "")
+                    .replacingOccurrences(of: " ", with: "")
+                if isNumeric {
+                    out = out.replacingOccurrences(of: ".", with: "")
+                        .replacingOccurrences(of: "o", with: "0")
+                        .replacingOccurrences(of: "i", with: "1")
+                        .replacingOccurrences(of: "l", with: "1")
+                        .replacingOccurrences(of: "s", with: "5")
+                        .replacingOccurrences(of: "b", with: "8")
+                }
+                return out
+            }
+            let normTarget = normOCR(target)
+            var candidateHints: [String] = []
+
             for pageNumber in pages {
                 if let ocrPage = ocr[pageNumber] {
                     let rects = PlanHighlightResolver.matchRects(target: target, in: ocrPage, mode: matchMode, preferSpan: true)
                     scopedHits += rects.filter { $0.intersects(clip) }.count
-                    if ocrPage.lines.contains(where: { $0.rect.intersects(clip) }) {
-                        hasOCRWordsInBox = true
+                    if !normTarget.isEmpty {
+                        for line in ocrPage.lines where line.rect.intersects(clip) {
+                            if normOCR(line.text).contains(normTarget) {
+                                hasNormalizedMatchInBox = true
+                                break
+                            }
+                            for word in line.words where word.rect.intersects(clip) {
+                                if normOCR(word.text).contains(normTarget) {
+                                    hasNormalizedMatchInBox = true
+                                    break
+                                }
+                            }
+                            if hasNormalizedMatchInBox { break }
+                        }
+                    }
+                    if scopedHits == 0 && !hasNormalizedMatchInBox && !rects.isEmpty {
+                        let rows = PromptLibrary.groupOCRLinesIntoRows(ocrPage.lines, page: pageNumber)
+                        let formatted = rects.prefix(4).map { r in
+                            let b = "[\(Int(r.minX.rounded())),\(Int(r.minY.rounded())),\(Int(r.maxX.rounded())),\(Int(r.maxY.rounded()))]"
+                            let label = rows.min { abs($0.unionRect.midY - r.midY) < abs($1.unionRect.midY - r.midY) }?.label ?? ""
+                            return label.isEmpty ? b : "\(b) (\(label))"
+                        }.joined(separator: ", ")
+                        candidateHints.append("Page \(pageNumber) actual matches: \(formatted)")
                     }
                 }
             }
@@ -573,13 +612,13 @@ enum ModificationPlanValidator {
                     operationID: operationID
                 )]
             }
-            if scopedHits == 0 && !hasOCRWordsInBox {
-                // Only check native text if no OCR box was present.
+            if scopedHits == 0 && !hasNormalizedMatchInBox {
                 let hasNative = pages.contains { countOccurrences(of: target, in: document.text(forPage: $0), mode: matchMode) > 0 }
                 if !hasNative {
+                    let hint = candidateHints.isEmpty ? "" : " \(candidateHints.joined(separator: "; "))."
                     return [.init(
-                        severity: .warning,
-                        message: "Target text “\(target)” was not found inside the specified bbox on the selected page(s).",
+                        severity: .error,
+                        message: "Target text “\(target)” was not found inside the specified bbox on the selected page(s).\(hint)",
                         operationID: operationID
                     )]
                 }

@@ -90,7 +90,7 @@ enum PromptLibrary {
         let overheadTokens = 3_200
         let responseHeadroom = min(8_192, max(2_048, resolvedContext / 8))
         let usableTokens = max(1_500, resolvedContext - responseHeadroom - overheadTokens)
-        return min(80_000, max(4_500, usableTokens * 3))
+        return min(24_000, max(4_500, usableTokens * 3))
     }
 
     // MARK: - Row-grouped OCR formatting

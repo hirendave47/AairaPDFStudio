@@ -246,6 +246,8 @@ actor AIPlanner {
         var bestCandidate: CandidatePlan?
         var transcript: [String] = []
         var sawAnyToolCall = false
+        var dryRunCount = 0
+        var memoryCompactions = 0
 
         func recordCandidate(_ plan: ModificationPlan, raw: String, issues: [PlanIssue], dryRunFailures: Int = 0) {
             let blockingCount = issues.filter { $0.severity == .error }.count
@@ -274,6 +276,13 @@ actor AIPlanner {
             try Task.checkCancellation()
             onStatus?(step == 1 ? "Analyzing request…" : "Agent step \(step) of \(maxSteps)…")
 
+            let totalChars = messages.reduce(0) { $0 + $1.content.count + $1.toolCalls.reduce(0) { $0 + $1.arguments.count } }
+            if totalChars > 32_000 {
+                AppLogger.log(.info, category: "Planner",
+                              message: "Step \(step): compacting older context (\(totalChars) chars)")
+                Self.compactContextForMemory(in: &messages, aggressive: false)
+            }
+
             let result: ChatResult
             do {
                 // Keep native model thinking enabled during planning (no forced json_schema grammar).
@@ -285,6 +294,13 @@ actor AIPlanner {
                     model: activeModel,
                     disableThinking: false
                 )
+            } catch let failure as EngineFailure where failure.code == "prefill_memory_exceeded" && memoryCompactions < 2 {
+                memoryCompactions += 1
+                AppLogger.log(.warning, category: "Planner",
+                              message: "oMLX prefill memory guard triggered at step \(step); compacting older context and retrying.")
+                onStatus?("Compacting context for oMLX memory limit…")
+                Self.compactContextForMemory(in: &messages, aggressive: true)
+                continue
             } catch let failure as EngineFailure
                 where usedVision && (failure.code == "vision_unsupported" || failure.code == "model_not_found") {
                 AppLogger.log(.warning, category: "Planner",
@@ -333,7 +349,7 @@ actor AIPlanner {
                             ocr: ocr,
                             includeCoords: includeCoords
                         )
-                        messages.append(.tool(callID: call.id, name: call.name, content: String(text.prefix(24_000))))
+                        messages.append(.tool(callID: call.id, name: call.name, content: String(text.prefix(20_000))))
 
                     case "search_document":
                         let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -438,12 +454,16 @@ actor AIPlanner {
                                 && ModificationPlanValidator.missingDeterministicCalculation(plan: submitted, instruction: instruction)
                             let formattedRaw = call.arguments
                             if blocking.isEmpty && !needsCalc {
-                                if let dryRunRunner, step < maxSteps {
+                                if let dryRunRunner, step < maxSteps, dryRunCount < 2 {
+                                    dryRunCount += 1
                                     onStatus?("Step \(step) · Verifying plan against PDF…")
                                     if let dryReport = try? await dryRunRunner(submitted), !dryReport.failures.isEmpty {
+                                        AppLogger.log(.warning, category: "Planner",
+                                                      message: "Step \(step) dry-run found \(dryReport.failures.count) failure(s): \(dryReport.failures.prefix(3).joined(separator: " | "))")
                                         recordCandidate(submitted, raw: formattedRaw, issues: issues,
                                                         dryRunFailures: dryReport.failures.count)
                                         let warnings = issues.filter { $0.severity == .warning }.prefix(4).map { "WARNING: \($0.message)" }
+                                        Self.compactOlderSubmitPlans(in: &messages)
                                         messages.append(.tool(callID: call.id, name: call.name, content: Self.encodeJSONObject([
                                             "accepted": false,
                                             "errors": dryReport.failures,
@@ -478,6 +498,7 @@ actor AIPlanner {
                                 feedback.append(hint)
                             }
                             let warnings = issues.filter { $0.severity == .warning }.prefix(4).map { "WARNING: \($0.message)" }
+                            Self.compactOlderSubmitPlans(in: &messages)
                             messages.append(.tool(callID: call.id, name: call.name, content: Self.encodeJSONObject([
                                 "accepted": false,
                                 "errors": feedback,
@@ -1000,6 +1021,50 @@ actor AIPlanner {
             response["note"] = "Multiple matches found. Pass a match's `bbox` on `replace_text` to change only that occurrence, or omit `bbox` to replace every match on that page."
         }
         return encodeJSONObject(response)
+    }
+
+    private static func compactContextForMemory(in messages: inout [ChatMessage], aggressive: Bool) {
+        compactOlderSubmitPlans(in: &messages)
+        // Preserve system prompt (0), initial user prompt (1), and the most recent tail of turns.
+        let keepTail = aggressive ? 2 : 4
+        let upperBound = max(2, messages.count - keepTail)
+        guard upperBound > 2 else { return }
+
+        for idx in 2..<upperBound {
+            let msg = messages[idx]
+            if msg.role == "tool",
+               let toolName = msg.toolName,
+               (toolName == "read_page" || toolName == "search_document" || aggressive),
+               msg.content.count > 450 {
+                let note = #"{"compacted":true,"note":"Earlier \#(toolName) output compacted to fit oMLX memory; re-call if needed."}"#
+                messages[idx] = .tool(callID: msg.toolCallID ?? "", name: toolName, content: note)
+            } else if aggressive && msg.hasImages {
+                messages[idx] = ChatMessage(
+                    role: msg.role,
+                    content: msg.content,
+                    imageDataURLs: [],
+                    toolCalls: msg.toolCalls,
+                    toolCallID: msg.toolCallID,
+                    toolName: msg.toolName
+                )
+            }
+        }
+    }
+
+    private static func compactOlderSubmitPlans(in messages: inout [ChatMessage]) {
+        // Keep the latest assistant turn intact; replace earlier large submit_plan argument payloads
+        // so repeated validation/dry-run retries don't bloat oMLX's KV cache.
+        guard let lastAssistantIdx = messages.lastIndex(where: { $0.role == "assistant" }) else { return }
+        for idx in 0..<lastAssistantIdx {
+            let msg = messages[idx]
+            if msg.role == "assistant" && msg.toolCalls.contains(where: { $0.name == "submit_plan" && $0.arguments.count > 400 }) {
+                let compactedCalls = msg.toolCalls.map { call -> ToolCall in
+                    guard call.name == "submit_plan", call.arguments.count > 400 else { return call }
+                    return ToolCall(id: call.id, name: call.name, arguments: #"{"summary":"[superseded draft]"}"#)
+                }
+                messages[idx] = .assistant(msg.content, toolCalls: compactedCalls)
+            }
+        }
     }
 
     private static func toolStatusDescription(name: String, args: [String: Any]) -> String {

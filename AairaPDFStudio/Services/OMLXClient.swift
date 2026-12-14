@@ -683,6 +683,13 @@ actor OMLXClient {
                         details: detail
                     )
                 }
+                if lowered.contains("prefill_memory_exceeded") || lowered.contains("prefill memory") {
+                    throw EngineFailure(
+                        code: "prefill_memory_exceeded",
+                        message: "oMLX prefill memory guard rejected the prompt size.",
+                        details: detail
+                    )
+                }
                 if lowered.contains("image") && (lowered.contains("support") || lowered.contains("multimodal") || lowered.contains("vision")) {
                     throw EngineFailure(
                         code: "vision_unsupported",

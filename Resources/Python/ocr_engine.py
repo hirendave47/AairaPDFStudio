@@ -544,8 +544,8 @@ def locate_in_bbox_ocr(lines: list[dict], bbox: list[float], target_text: str,
                 return [[round(r.x0 - padding, 2), round(r.y0 - padding, 2),
                          round(r.x1 + padding, 2), round(r.y1 + padding, 2)]]
 
-    # 3. If bbox tightly encloses 1-3 OCR words (a single table cell), target those words directly.
-    if 1 <= len(intersecting_words) <= 3:
+    # 3. Only match a tight cell directly when target_text is explicitly wildcard "*".
+    if target_text.strip() == "*" and 1 <= len(intersecting_words) <= 3:
         x0 = min(w["rect"][0] for w in intersecting_words) - padding
         y0 = min(w["rect"][1] for w in intersecting_words) - padding
         x1 = max(w["rect"][2] for w in intersecting_words) + padding
