@@ -351,8 +351,12 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
         raw_rects = _rect_list(found["rects"])
         bbox_filter = op.get("bbox")
         if bbox_filter is not None and len(bbox_filter) == 4:
-            clip = pymupdf.Rect([float(v) for v in bbox_filter]) + (-4.0, -4.0, 4.0, 4.0)
-            rects = [r for r in raw_rects if r.intersects(clip)]
+            exact_box = pymupdf.Rect([float(v) for v in bbox_filter])
+            center_clip = exact_box + (-2.0, -1.0, 2.0, 1.0)
+            clip = exact_box + (-4.0, -4.0, 4.0, 4.0)
+            rects = [r for r in raw_rects if center_clip.contains(pymupdf.Point((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0))]
+            if not rects:
+                rects = [r for r in raw_rects if r.intersects(clip)]
             if not rects and not has_native_text:
                 fallback_lines = precomputed
                 if not fallback_lines and ocr_available():

@@ -553,8 +553,9 @@ enum ModificationPlanValidator {
                                          operationID: String) -> [PlanIssue] {
         guard !pages.isEmpty else { return [] }
         if let bbox, bbox.count == 4 {
-            let clip = CGRect(x: bbox[0], y: bbox[1], width: max(1, bbox[2] - bbox[0]), height: max(1, bbox[3] - bbox[1]))
-                .insetBy(dx: -4, dy: -4)
+            let exactBox = CGRect(x: bbox[0], y: bbox[1], width: max(1, bbox[2] - bbox[0]), height: max(1, bbox[3] - bbox[1]))
+            let centerClip = exactBox.insetBy(dx: -2, dy: -1)
+            let looseClip = exactBox.insetBy(dx: -4, dy: -4)
             var scopedHits = 0
             var hasNormalizedMatchInBox = false
             let isNumeric = target.rangeOfCharacter(from: .decimalDigits) != nil
@@ -578,14 +579,17 @@ enum ModificationPlanValidator {
             for pageNumber in pages {
                 if let ocrPage = ocr[pageNumber] {
                     let rects = PlanHighlightResolver.matchRects(target: target, in: ocrPage, mode: matchMode, preferSpan: true)
-                    scopedHits += rects.filter { $0.intersects(clip) }.count
+                    let centerMatches = rects.filter { centerClip.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+                    let matchedInBox = centerMatches.isEmpty ? rects.filter { $0.intersects(looseClip) } : centerMatches
+                    scopedHits += matchedInBox.count
                     if !normTarget.isEmpty {
-                        for line in ocrPage.lines where line.rect.intersects(clip) {
-                            if normOCR(line.text).contains(normTarget) {
+                        for line in ocrPage.lines where line.rect.intersects(looseClip) {
+                            if centerClip.contains(CGPoint(x: line.rect.midX, y: line.rect.midY)),
+                               normOCR(line.text).contains(normTarget) {
                                 hasNormalizedMatchInBox = true
                                 break
                             }
-                            for word in line.words where word.rect.intersects(clip) {
+                            for word in line.words where centerClip.contains(CGPoint(x: word.rect.midX, y: word.rect.midY)) {
                                 if normOCR(word.text).contains(normTarget) {
                                     hasNormalizedMatchInBox = true
                                     break
@@ -609,7 +613,7 @@ enum ModificationPlanValidator {
                 var rowHint = ""
                 if let firstPage = pages.first, let ocrPage = ocr[firstPage] {
                     let rects = PlanHighlightResolver.matchRects(target: target, in: ocrPage, mode: matchMode, preferSpan: true)
-                        .filter { $0.intersects(clip) }
+                        .filter { $0.intersects(looseClip) }
                     let rows = PromptLibrary.groupOCRLinesIntoRows(ocrPage.lines, page: firstPage)
                     let formatted = rects.prefix(4).map { r in
                         let b = "[\(Int(r.minX.rounded())),\(Int(r.minY.rounded())),\(Int(r.maxX.rounded())),\(Int(r.maxY.rounded()))]"
