@@ -138,9 +138,13 @@ The model returns JSON such as:
 
 Decoding tolerates code fences and surrounding prose while preserving any
 unknown fields on each operation so validation can reject them explicitly.
-Swift validation runs first; a plan with blocking errors is sent back to the
-model once with the findings, and the accepted plan is also checked by Python's
-`validate_plan` command before the user applies it.
+In agent mode (`AIPlanner`), the model uses `read_page`, `search_document` (with
+OCR-normalized fuzzy fallback), `calculate_totals` / `format_amount`, and
+`inspect_page_image`, then calls `submit_plan`. `submit_plan` runs Swift
+validation (including collision detection and `bbox` verification), optional
+Python dry-run execution (`PlanExecutionService.dryRun`), and sliding-window
+context compaction (`compactContextForMemory`) with automatic recovery on
+`prefill_memory_exceeded`.
 
 ## Undo and redo
 
@@ -151,14 +155,24 @@ back local UI state if replay fails.
 
 ## Scanned documents
 
-For image-only pages, inspection triggers OCR using the preferred engine (Apple
-Vision or Tesseract, with fallback when the primary fails). During Python
-execution, `locate_text` renders the page (capped by the configured megapixel
-limit), applies optional preprocessing, runs Tesseract, matches exact spans or
-normalized phrases, and maps pixel boxes back to PDF points. `remove_text` and
-`redact_region` apply **true pixel redaction** (`PDF_REDACT_IMAGE_PIXELS`) so
-underlying pixels are erased rather than covered. Only touched images are
-re-encoded to keep output sizes close to the original.
+For image-only pages, inspection triggers **two-phase sequential OCR**:
+
+1. **Phase 1 (Apple Vision or Tesseract)**: Extracts line and whitespace-intact
+   word bounding boxes (`[x0, y0, x1, y1]` in top-left PDF points), with a fast
+   strict (`usesLanguageCorrection = false`) Vision pass on low-confidence or
+   anomalous numeric lines.
+2. **Phase 2 (Hybrid oMLX OCR, default)**: Sequentially crops uncertain or
+   anomalous numeric lines and verifies them with a specialized oMLX OCR model
+   (`PaddleOCR-VL-1.8-bf16` or `GLM-OCR-bf16`) while preserving Apple Vision's
+   exact bounding boxes.
+
+During Python execution, `locate_text` (and `locate_in_bbox_ocr` when an
+explicit `bbox` is provided) maps target text back to PDF points and updates the
+in-memory OCR sidecar across sequential operations. `replace_text`, `remove_text`,
+and `redact_region` apply **true pixel redaction** (`PDF_REDACT_IMAGE_PIXELS`
+with `PDF_REDACT_TEXT_NONE` on scanned pages so adjacent newly drawn rows are
+not erased), and `_aligned_textbox` auto-fits single-line numbers without
+wrapping at commas.
 
 Verification re-renders affected pages and checks absent/present text with OCR
 using the requested language.
@@ -166,8 +180,8 @@ using the requested language.
 ## Threading and performance
 
 - Swift concurrency with targeted strict checking (`SWIFT_STRICT_CONCURRENCY = targeted`): services are actors, UI state is `@MainActor`, and active UI operations run under a tracked cancellable task handle.
-- `InferenceGate` serializes model requests FIFO with cancellation safety so reasoning and vision models do not contend for local unified memory.
-- `ProcessRunner` bounds concurrent subprocesses (`1...8`).
+- `InferenceGate` serializes **all** model execution FIFO (Apple Vision, Tesseract, oMLX OCR, and oMLX LLM) so only one model runs at any time (`maxConcurrentTasks` defaults to `1`).
+- `ProcessRunner` bounds concurrent subprocesses (`1...8`, default `1`).
 - Inspection and OCR outputs are cached on disk keyed by source SHA-256 (and OCR settings), and sidebar thumbnails live in a bounded `NSCache` (150 items / 64 MB).
 - Engine calls are one-shot processes (no resident daemon) with explicit timeouts.
 
