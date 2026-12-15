@@ -606,9 +606,23 @@ enum ModificationPlanValidator {
                 }
             }
             if scopedHits > 1 && !isAllPages {
+                var rowHint = ""
+                if let firstPage = pages.first, let ocrPage = ocr[firstPage] {
+                    let rects = PlanHighlightResolver.matchRects(target: target, in: ocrPage, mode: matchMode, preferSpan: true)
+                        .filter { $0.intersects(clip) }
+                    let rows = PromptLibrary.groupOCRLinesIntoRows(ocrPage.lines, page: firstPage)
+                    let formatted = rects.prefix(4).map { r in
+                        let b = "[\(Int(r.minX.rounded())),\(Int(r.minY.rounded())),\(Int(r.maxX.rounded())),\(Int(r.maxY.rounded()))]"
+                        let label = rows.min { abs($0.unionRect.midY - r.midY) < abs($1.unionRect.midY - r.midY) }?.label ?? ""
+                        return label.isEmpty ? b : "\(b) (\(label))"
+                    }.joined(separator: ", ")
+                    if !formatted.isEmpty {
+                        rowHint = " Narrow bbox to a single row: \(formatted)."
+                    }
+                }
                 return [.init(
-                    severity: .warning,
-                    message: "Target text “\(target)” matched \(scopedHits) occurrences inside the specified bbox.",
+                    severity: .error,
+                    message: "Target text “\(target)” matched \(scopedHits) occurrences inside the specified bbox.\(rowHint)",
                     operationID: operationID
                 )]
             }

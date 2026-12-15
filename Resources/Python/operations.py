@@ -108,11 +108,11 @@ def redact_rects(page: pymupdf.Page, rects: list[pymupdf.Rect], fill=(1.0, 1.0, 
     page.apply_redactions(images=images, text=text_mode)
 
 
-def _sample_region_colors(
+def _sample_region_style(
     page: pymupdf.Page, rect: pymupdf.Rect
-) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    """Sample background fill and ink foreground RGB (0–1) around a scanned box."""
-    default = ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+) -> tuple[tuple[float, float, float], tuple[float, float, float], bool]:
+    """Sample background fill, ink foreground RGB (0–1), and boldness around a scanned box."""
+    default = ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), False)
     try:
         clip = pymupdf.Rect(
             max(page.rect.x0, rect.x0 - 3.0),
@@ -151,6 +151,7 @@ def _sample_region_colors(
         bg_lum = 0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b
 
         fg = (0.08, 0.08, 0.08) if bg_lum >= 128.0 else (0.95, 0.95, 0.95)
+        is_bold = False
         if inner:
             inner.sort(key=lambda item: item[0], reverse=(bg_lum < 128.0))
             sample_count = max(1, len(inner) // 8)
@@ -162,9 +163,20 @@ def _sample_region_colors(
             fg_lum = 0.299 * fg_r + 0.587 * fg_g + 0.114 * fg_b
             if abs(bg_lum - fg_lum) >= 40.0:
                 fg = (fg_r / 255.0, fg_g / 255.0, fg_b / 255.0)
-        return (bg, fg)
+            dark_count = sum(1 for item in inner if abs(item[0] - bg_lum) >= 50.0)
+            ink_ratio = dark_count / max(1, len(inner))
+            is_bold = ink_ratio >= 0.23
+        return (bg, fg, is_bold)
     except Exception:
         return default
+
+
+def _sample_region_colors(
+    page: pymupdf.Page, rect: pymupdf.Rect
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Sample background fill and ink foreground RGB (0–1) around a scanned box."""
+    bg, fg, _ = _sample_region_style(page, rect)
+    return (bg, fg)
 
 
 def _aligned_textbox(page_rect: pymupdf.Rect, rect: pymupdf.Rect, needed_width: float,
@@ -323,7 +335,8 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
         page = doc[number - 1]
         has_native_text = bool(page.get_text("text").strip())
         scanned_page = _is_scanned(page)
-        padding = float(op.get("padding", 0.5 if (has_native_text and not scanned_page) else 1.5))
+        # Keep vertical padding tight on scanned tables so adjacent rows' fill rects don't clip neighbors.
+        padding = float(op.get("padding", 0.4 if (has_native_text and not scanned_page) else 0.5))
         precomputed = ocr_sidecar.get(number)
         found = locate_text(
             page,
@@ -364,10 +377,10 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
 
         via_ocr = found["source"] in ("ocr", "ocr_sidecar") or not has_native_text
         attributes = {} if via_ocr else _find_span_attributes(page, target)
-        sampled = [_sample_region_colors(page, rect) if via_ocr else ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+        sampled = [_sample_region_style(page, rect) if via_ocr else ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), False)
                    for rect in rects]
 
-        for rect, (bg, _) in zip(rects, sampled):
+        for rect, (bg, _, _) in zip(rects, sampled):
             rect_fill = explicit_fill if explicit_fill is not None else bg
             page.add_redact_annot(rect, fill=rect_fill)
         redact_mode = pymupdf.PDF_REDACT_IMAGE_PIXELS if via_ocr else pymupdf.PDF_REDACT_IMAGE_NONE
@@ -377,22 +390,24 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
             context["rewrote_images"] = True
             _update_ocr_sidecar(precomputed, rects, replacement=replacement)
 
-        fontname = _normalize_font(op.get("font") or attributes.get("font"))
+        explicit_font = op.get("font")
+        base_fontname = _normalize_font(explicit_font or attributes.get("font"))
         last_fontsize = explicit_size or float(attributes.get("size") or 10.0)
         overflows = 0
-        for rect, (_, fg) in zip(rects, sampled):
+        for rect, (_, fg, is_bold) in zip(rects, sampled):
+            fontname = "hebo" if (via_ocr and not explicit_font and is_bold and base_fontname == "helv") else base_fontname
             if explicit_size is not None:
                 fontsize = explicit_size
             elif via_ocr:
                 unpadded_h = max(4.0, rect.height - 2.0 * padding)
-                fontsize = round(min(48.0, max(6.0, unpadded_h * 0.88)), 1)
+                fontsize = round(min(48.0, max(6.0, unpadded_h * 0.86)), 1)
             else:
                 fontsize = float(attributes.get("size") or 10.0)
 
             needed_width = pymupdf.get_text_length(replacement, fontname=fontname, fontsize=fontsize)
-            if via_ocr and explicit_size is None and needed_width > rect.width + 2.0:
-                ratio = max(0.72, (rect.width + 1.5) / max(1.0, needed_width))
-                fontsize = round(max(5.5, fontsize * ratio), 1)
+            if via_ocr and explicit_size is None and needed_width > rect.width + 4.0:
+                ratio = max(0.75, (rect.width + 3.0) / max(1.0, needed_width))
+                fontsize = round(max(6.0, fontsize * ratio), 1)
                 needed_width = pymupdf.get_text_length(replacement, fontname=fontname, fontsize=fontsize)
 
             color = explicit_color if explicit_color is not None else (
