@@ -371,14 +371,20 @@ enum PromptLibrary {
             let list = attachedVisionPages.map(String.init).joined(separator: ", ")
             visionNote = "\nATTACHED PAGE IMAGES: Rendered image(s) for page(s) \(list) are attached in order for visual verification alongside the extracted text.\n"
         }
-        let closing = agentMode
-            ? "Use the available tools to inspect any repeated targets or compute totals deterministically, then call `submit_plan`."
-            : "Produce the complete modification plan as a single raw JSON object (only registry operations, no paths, no code)."
+        let includeCoords = document.pageCount <= 6 && ocr.values.contains { !$0.lines.isEmpty }
+        let closing: String
+        if agentMode {
+            closing = includeCoords
+                ? "All [x0,y0,x1,y1] cell coordinates are already included above. Call `calculate_totals` / `format_amount` for any arithmetic, then call `submit_plan` directly (only call `search_document` or `read_page` if something is missing)."
+                : "Use the available tools to inspect any repeated targets or compute totals deterministically, then call `submit_plan`."
+        } else {
+            closing = "Produce the complete modification plan as a single raw JSON object (only registry operations, no paths, no code)."
+        }
         return """
         USER INSTRUCTION:
         \(instruction)
         \(visionNote)
-        \(documentContext(document: document, ocr: ocr, instruction: instruction, characterBudget: budget))
+        \(documentContext(document: document, ocr: ocr, instruction: instruction, characterBudget: budget, includeCoords: includeCoords))
 
         \(closing)
         """
