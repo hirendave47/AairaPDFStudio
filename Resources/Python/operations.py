@@ -100,11 +100,12 @@ def _job_output_path(op: dict, context: dict, default_name: str) -> str:
 # ---------------------------------------------------------------------------
 
 def redact_rects(page: pymupdf.Page, rects: list[pymupdf.Rect], fill=(1.0, 1.0, 1.0),
-                 pixel_redaction: bool = True) -> None:
+                 pixel_redaction: bool = True, preserve_text: bool = False) -> None:
     for rect in rects:
         page.add_redact_annot(rect, fill=fill)
     images = pymupdf.PDF_REDACT_IMAGE_PIXELS if pixel_redaction else pymupdf.PDF_REDACT_IMAGE_NONE
-    page.apply_redactions(images=images)
+    text_mode = getattr(pymupdf, "PDF_REDACT_TEXT_NONE", 1) if preserve_text else getattr(pymupdf, "PDF_REDACT_TEXT_REMOVE", 0)
+    page.apply_redactions(images=images, text=text_mode)
 
 
 def _sample_region_colors(
@@ -169,7 +170,7 @@ def _sample_region_colors(
 def _aligned_textbox(page_rect: pymupdf.Rect, rect: pymupdf.Rect, needed_width: float,
                      fontsize: float, align: int, via_ocr: bool) -> pymupdf.Rect:
     pad_x = 0.0 if via_ocr else 4.0
-    extra = 2.0 if via_ocr else 6.0
+    extra = 8.0 if via_ocr else 8.0
     margin = 4.0 if via_ocr else 12.0
     if align == 2:
         x1 = min(page_rect.width - margin, rect.x1 + pad_x)
@@ -183,10 +184,10 @@ def _aligned_textbox(page_rect: pymupdf.Rect, rect: pymupdf.Rect, needed_width: 
         x0 = max(margin, rect.x0 - (0.5 if via_ocr else 1.0))
         x1 = min(page_rect.width - margin, max(rect.x1 + pad_x, x0 + needed_width + extra))
     if via_ocr:
-        box_h = max(rect.height + 3.0, fontsize * 1.6)
+        box_h = max(rect.height + 3.0, fontsize * 1.7)
         y0 = max(0.0, rect.y0 + 1.2 - fontsize * 0.12)
         return pymupdf.Rect(x0, y0, x1, y0 + box_h)
-    box_h = max(rect.height + 4.0, fontsize * 1.45)
+    box_h = max(rect.height + 4.0, fontsize * 1.65)
     return pymupdf.Rect(x0, rect.y0 - 1.0, x1, rect.y0 - 1.0 + box_h)
 
 
@@ -290,7 +291,8 @@ def redact_region(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     for number in pages:
         page = doc[number - 1]
         page_fill = _sample_region_colors(page, rects[0])[0] if auto_fill else fill
-        redact_rects(page, rects, fill=page_fill, pixel_redaction=pixel)
+        redact_rects(page, rects, fill=page_fill, pixel_redaction=pixel,
+                     preserve_text=(pixel and bool(page.get_image_info())))
         if pixel and page.get_image_info():
             context["rewrote_images"] = True
     context["mutated"] = True
@@ -369,7 +371,8 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
             rect_fill = explicit_fill if explicit_fill is not None else bg
             page.add_redact_annot(rect, fill=rect_fill)
         redact_mode = pymupdf.PDF_REDACT_IMAGE_PIXELS if via_ocr else pymupdf.PDF_REDACT_IMAGE_NONE
-        page.apply_redactions(images=redact_mode)
+        text_mode = getattr(pymupdf, "PDF_REDACT_TEXT_NONE", 1) if via_ocr else getattr(pymupdf, "PDF_REDACT_TEXT_REMOVE", 0)
+        page.apply_redactions(images=redact_mode, text=text_mode)
         if via_ocr:
             context["rewrote_images"] = True
             _update_ocr_sidecar(precomputed, rects, replacement=replacement)
@@ -500,19 +503,22 @@ def add_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     overflows = 0
     for number in pages:
         page = doc[number - 1]
-        box = rect or pymupdf.Rect(72, 72, page.rect.width - 72, page.rect.height - 72)
         if explicit_size is not None:
             fontsize = explicit_size
+            box = rect or pymupdf.Rect(72, 72, page.rect.width - 72, page.rect.height - 72)
+            if box.y1 - box.y0 < fontsize * 1.6:
+                box = pymupdf.Rect(box.x0, box.y0, box.x1, box.y0 + fontsize * 1.7)
         elif rect is not None:
             fontsize = round(min(18.0, max(5.5, rect.height * 0.85)), 1)
             needed_width = pymupdf.get_text_length(text, fontname=fontname, fontsize=fontsize)
             if needed_width > max(1.0, rect.width):
-                ratio = max(0.65, rect.width / needed_width)
+                ratio = max(0.60, rect.width / needed_width)
                 fontsize = round(max(5.5, fontsize * ratio), 1)
+                needed_width = pymupdf.get_text_length(text, fontname=fontname, fontsize=fontsize)
+            box = _aligned_textbox(page.rect, rect, needed_width, fontsize, align, via_ocr=True)
         else:
             fontsize = 11.0
-        if box.y1 - box.y0 < fontsize * 1.35:
-            box = pymupdf.Rect(box.x0, box.y0, box.x1, box.y0 + fontsize * 1.55)
+            box = pymupdf.Rect(72, 72, page.rect.width - 72, page.rect.height - 72)
         remaining = page.insert_textbox(box, text, fontsize=fontsize, fontname=fontname, color=color, align=align)
         if remaining < 0 and explicit_size is None and rect is not None:
             needed = pymupdf.get_text_length(text, fontname=fontname, fontsize=fontsize)

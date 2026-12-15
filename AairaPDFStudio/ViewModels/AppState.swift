@@ -67,7 +67,7 @@ final class AppState: ObservableObject {
     @Published var planIssues: [PlanIssue] = []
     @Published var enabledOperationIDs: Set<String> = []
     @Published var lastPlanInstruction: String = ""
-    @Published var attachPageImages = false
+    @Published var attachPageImages = true
     @Published var selectedOperationID: String?
     private var lastPlanUsedCalcTool = false
     @Published var planHighlights: [PDFTargetHighlight] = []

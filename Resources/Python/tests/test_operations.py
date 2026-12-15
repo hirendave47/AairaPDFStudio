@@ -358,3 +358,54 @@ def test_add_text_autofits_small_table_cell(tmp_path):
     assert res["details"]["overflows"] == 0
     assert "2,280.51" in doc[0].get_text("text")
     doc.close()
+
+
+def test_adjacent_scanned_rows_not_erased_and_no_comma_wrap(tmp_path):
+    import pymupdf
+    from operations import execute_operation
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 595, 842), False)
+    pix.clear_with(255)
+    page.insert_image(page.rect, pixmap=pix)
+
+    sidecar = {
+        1: [
+            {
+                "text": "46,694.92",
+                "rect": [212.0, 291.0, 253.0, 301.0],
+                "confidence": 0.95,
+                "words": [{"text": "46,694.92", "rect": [212.0, 291.0, 253.0, 301.0], "confidence": 0.95}],
+            },
+            {
+                "text": "20,338.98",
+                "rect": [212.0, 301.0, 253.0, 311.0],
+                "confidence": 0.95,
+                "words": [{"text": "20,338.98", "rect": [212.0, 301.0, 253.0, 311.0], "confidence": 0.95}],
+            },
+            {
+                "text": "1,830.51",
+                "rect": [309.0, 302.0, 343.0, 313.0],
+                "confidence": 0.95,
+                "words": [{"text": "1,830.51", "rect": [309.0, 302.0, 343.0, 313.0], "confidence": 0.95}],
+            },
+        ]
+    }
+    ctx = {"ocr_sidecar": sidecar, "ocr_language": "eng"}
+    r1 = execute_operation(doc, {"id": "op-1", "type": "replace_text", "page": 1, "target_text": "46,694.92", "replacement_text": "49,694.92", "align": 2}, ctx)
+    r2 = execute_operation(doc, {"id": "op-2", "type": "replace_text", "page": 1, "target_text": "20,338.98", "replacement_text": "25,338.98", "align": 2}, ctx)
+    r3 = execute_operation(doc, {"id": "op-3", "type": "replace_text", "page": 1, "target_text": "1,830.51", "replacement_text": "2,280.51", "bbox": [309, 302, 343, 313], "align": 2}, ctx)
+    r4 = execute_operation(doc, {"id": "op-4", "type": "add_text", "page": 1, "text": "1,452.95", "bbox": [309, 364, 345, 373], "align": 2}, ctx)
+
+    assert r1["status"] == "ok"
+    assert r2["status"] == "ok"
+    assert r3["status"] == "ok"
+    assert r4["status"] == "ok"
+    assert r4["details"]["overflows"] == 0
+    text = doc[0].get_text("text")
+    assert "49,694.92" in text
+    assert "25,338.98" in text
+    assert "2,280.51" in text
+    assert "1,452.95" in text
+    doc.close()
