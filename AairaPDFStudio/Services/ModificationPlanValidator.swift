@@ -558,6 +558,7 @@ enum ModificationPlanValidator {
             let looseClip = exactBox.insetBy(dx: -4, dy: -4)
             var scopedHits = 0
             var hasNormalizedMatchInBox = false
+            var ocrTextInBox: String?
             let isNumeric = target.rangeOfCharacter(from: .decimalDigits) != nil
             func normOCR(_ s: String) -> String {
                 var out = s.lowercased()
@@ -584,12 +585,15 @@ enum ModificationPlanValidator {
                     scopedHits += matchedInBox.count
                     if !normTarget.isEmpty {
                         for line in ocrPage.lines where line.rect.intersects(looseClip) {
-                            if centerClip.contains(CGPoint(x: line.rect.midX, y: line.rect.midY)),
-                               normOCR(line.text).contains(normTarget) {
-                                hasNormalizedMatchInBox = true
-                                break
+                            if centerClip.contains(CGPoint(x: line.rect.midX, y: line.rect.midY)) {
+                                if ocrTextInBox == nil { ocrTextInBox = line.text }
+                                if normOCR(line.text).contains(normTarget) {
+                                    hasNormalizedMatchInBox = true
+                                    break
+                                }
                             }
                             for word in line.words where centerClip.contains(CGPoint(x: word.rect.midX, y: word.rect.midY)) {
+                                if ocrTextInBox == nil { ocrTextInBox = word.text }
                                 if normOCR(word.text).contains(normTarget) {
                                     hasNormalizedMatchInBox = true
                                     break
@@ -633,6 +637,13 @@ enum ModificationPlanValidator {
             if scopedHits == 0 && !hasNormalizedMatchInBox {
                 let hasNative = pages.contains { countOccurrences(of: target, in: document.text(forPage: $0), mode: matchMode) > 0 }
                 if !hasNative {
+                    if let foundInBox = ocrTextInBox, !foundInBox.isEmpty {
+                        return [.init(
+                            severity: .warning,
+                            message: "Target text “\(target)” was not matched verbatim inside bbox (OCR read “\(foundInBox)”); engine will use bbox-scoped OCR fallback.",
+                            operationID: operationID
+                        )]
+                    }
                     let hint = candidateHints.isEmpty ? "" : " \(candidateHints.joined(separator: "; "))."
                     return [.init(
                         severity: .error,

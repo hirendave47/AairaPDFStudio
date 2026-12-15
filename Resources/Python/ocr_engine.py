@@ -544,7 +544,18 @@ def locate_in_bbox_ocr(lines: list[dict], bbox: list[float], target_text: str,
                 return [[round(r.x0 - padding, 2), round(r.y0 - padding, 2),
                          round(r.x1 + padding, 2), round(r.y1 + padding, 2)]]
 
-    # 3. Only match a tight cell directly when target_text is explicitly wildcard "*".
+    # 3. Digit-prefix / similarity match for OCR-garbled numeric cells (e.g. "1,182.2ął" vs "1,182.20")
+    if is_numeric and intersecting_words:
+        target_digits = re.sub(r"\D", "", norm_target)
+        if len(target_digits) >= 3:
+            for word in intersecting_words:
+                word_digits = re.sub(r"\D", "", _normalize_ocr_text(word["text"], numeric_only=True))
+                if len(word_digits) >= 3 and (word_digits[:3] == target_digits[:3] or word_digits in target_digits or target_digits in word_digits):
+                    wr = word["rect"]
+                    return [[round(wr[0] - padding, 2), round(wr[1] - padding, 2),
+                             round(wr[2] + padding, 2), round(wr[3] + padding, 2)]]
+
+    # 4. Only match a tight cell directly when target_text is explicitly wildcard "*".
     if target_text.strip() == "*" and 1 <= len(intersecting_words) <= 3:
         x0 = min(w["rect"][0] for w in intersecting_words) - padding
         y0 = min(w["rect"][1] for w in intersecting_words) - padding
