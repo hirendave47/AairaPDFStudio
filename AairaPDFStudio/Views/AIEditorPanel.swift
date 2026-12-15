@@ -167,6 +167,58 @@ struct AIEditorPanel: View {
             .menuStyle(.borderlessButton)
             .accessibilityLabel("Reasoning model selector")
 
+            // Always show the oMLX OCR verification model selector on the front-end UI for higher accuracy.
+            Menu {
+                Button {
+                    state.settingsStore.update {
+                        $0.preferredOCREngine = "vision"
+                        $0.ocrVerificationModel = ""
+                    }
+                } label: {
+                    if state.settings.preferredOCREngine == "vision" {
+                        Label("Apple Vision only", systemImage: "checkmark")
+                    } else {
+                        Text("Apple Vision only")
+                    }
+                }
+                if !state.aiModels.isEmpty {
+                    Divider()
+                    ForEach(state.aiModels) { model in
+                        Button {
+                            state.settingsStore.update {
+                                $0.preferredOCREngine = "hybrid"
+                                $0.ocrVerificationModel = model.id
+                            }
+                        } label: {
+                            if state.settings.preferredOCREngine == "hybrid"
+                                && state.settings.ocrVerificationModel == model.id {
+                                Label("Hybrid OCR: \(model.id)", systemImage: "checkmark")
+                            } else {
+                                Text("Hybrid OCR: \(model.id)")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.viewfinder")
+                    Text(
+                        state.settings.preferredOCREngine == "hybrid"
+                            ? "OCR: Vision + \((state.settings.ocrVerificationModel.isEmpty ? "Auto oMLX" : state.settings.ocrVerificationModel))"
+                            : (state.settings.preferredOCREngine == "tesseract" ? "OCR: Tesseract" : "OCR: Apple Vision")
+                    )
+                    .lineLimit(1)
+                    Spacer()
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                }
+                .font(.caption)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel("OCR engine and verification model selector")
+
             if showAdvancedModel {
                 let visionModels = state.aiModels.filter(\.isVisionCapable)
                 let otherModels = state.aiModels.filter { !$0.isVisionCapable }

@@ -91,7 +91,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     // PDF processing
     var pythonExecutable: String = ""
     var pythonVirtualEnv: String = ""
-    var preferredOCREngine: String = "vision"      // vision | tesseract
+    var preferredOCREngine: String = "hybrid"      // vision | hybrid | tesseract
+    var ocrVerificationModel: String = ""         // optional oMLX OCR model (e.g. PaddleOCR-VL-1.8-bf16)
     var ocrLanguages: [String] = ["en-US"]
     var ocrDPI: Int = 300
     var ocrPreprocess = OCRPreprocessOptions()
@@ -120,7 +121,8 @@ struct AppSettings: Codable, Equatable, Sendable {
         ai = (try? c.decode(AIConfig.self, forKey: .ai)) ?? AIConfig()
         pythonExecutable = (try? c.decode(String.self, forKey: .pythonExecutable)) ?? ""
         pythonVirtualEnv = (try? c.decode(String.self, forKey: .pythonVirtualEnv)) ?? ""
-        preferredOCREngine = (try? c.decode(String.self, forKey: .preferredOCREngine)) ?? "vision"
+        preferredOCREngine = (try? c.decode(String.self, forKey: .preferredOCREngine)) ?? "hybrid"
+        ocrVerificationModel = (try? c.decode(String.self, forKey: .ocrVerificationModel)) ?? ""
         ocrLanguages = (try? c.decode([String].self, forKey: .ocrLanguages)) ?? ["en-US"]
         ocrDPI = (try? c.decode(Int.self, forKey: .ocrDPI)) ?? 300
         ocrPreprocess = (try? c.decode(OCRPreprocessOptions.self, forKey: .ocrPreprocess)) ?? OCRPreprocessOptions()

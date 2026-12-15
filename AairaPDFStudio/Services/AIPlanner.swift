@@ -452,8 +452,25 @@ actor AIPlanner {
                             let blocking = issues.filter { $0.severity == .error }
                             let needsCalc = !usedDeterministicCalc
                                 && ModificationPlanValidator.missingDeterministicCalculation(plan: submitted, instruction: instruction)
+                            let contentEditTypes: Set<String> = [
+                                "replace_text", "remove_text", "add_text", "redact_region",
+                                "fill_form", "generate_corrected_draft"
+                            ]
+                            let lowerInst = instruction.lowercased()
+                            let asksForContentEdit = lowerInst.contains("change")
+                                || lowerInst.contains("replace")
+                                || lowerInst.contains("price")
+                                || lowerInst.contains("gst")
+                                || lowerInst.contains("total")
+                                || lowerInst.contains("edit")
+                            let hasContentEdit = submitted.operations.contains { contentEditTypes.contains($0.type) }
+                            var extraBlocking: [String] = []
+                            if asksForContentEdit && !hasContentEdit {
+                                extraBlocking.append("ERROR: Your plan only includes metadata/OCR operations and makes no actual text or price edits to the PDF. Emit `replace_text` operations (with exact cell `bbox` from `read_page`/`search_document`) for every requested change.")
+                            }
+
                             let formattedRaw = call.arguments
-                            if blocking.isEmpty && !needsCalc {
+                            if blocking.isEmpty && !needsCalc && extraBlocking.isEmpty {
                                 if let dryRunRunner, step < maxSteps, dryRunCount < 2 {
                                     dryRunCount += 1
                                     onStatus?("Step \(step) · Verifying plan against PDF…")
@@ -491,6 +508,7 @@ actor AIPlanner {
                             recordCandidate(submitted, raw: formattedRaw, issues: issues, dryRunFailures: 0)
 
                             var feedback = blocking.map { "ERROR\($0.operationID.map { " [\($0)]" } ?? ""): \($0.message)" }
+                            feedback.append(contentsOf: extraBlocking)
                             if needsCalc {
                                 let hint = includeCalcTool
                                     ? "ERROR: The instruction asks to recalculate totals or tax. Call `calculate_totals` (not mental arithmetic) first, inspect the returned formatted strings, and re-submit the updated plan."

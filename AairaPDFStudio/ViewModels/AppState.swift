@@ -279,6 +279,13 @@ final class AppState: ObservableObject {
             }
             if !didAutoSelectVision {
                 didAutoSelectVision = true
+                if settings.ocrVerificationModel.isEmpty || !ids.contains(settings.ocrVerificationModel) {
+                    if let paddle = report.models.first(where: { $0.id.lowercased().contains("paddleocr") }) {
+                        settingsStore.update { $0.ocrVerificationModel = paddle.id }
+                    } else if let glm = report.models.first(where: { $0.id.lowercased().contains("glm-ocr") }) {
+                        settingsStore.update { $0.ocrVerificationModel = glm.id }
+                    }
+                }
                 if settings.ai.visionModel.isEmpty {
                     let reasoning = report.models.first { $0.id == settings.ai.reasoningModel }
                     if let preferred = (reasoning?.isVisionCapable == true ? reasoning : nil)
@@ -381,7 +388,9 @@ final class AppState: ObservableObject {
             try? await ensureJob(for: standardized)
 
             if outcome.info.needsOCR {
-                let engineLabel = settings.preferredOCREngine == "tesseract" ? "Tesseract" : "Apple Vision"
+                let engineLabel = settings.preferredOCREngine == "tesseract"
+                    ? "Tesseract"
+                    : (settings.preferredOCREngine == "hybrid" ? "Hybrid (Apple Vision + oMLX OCR)" : "Apple Vision")
                 log(.info, "OCR", "Document contains scanned pages; running \(engineLabel) OCR")
                 await runOCR()
             }
@@ -465,21 +474,39 @@ final class AppState: ObservableObject {
             return
         }
 
-        let preferred = settings.preferredOCREngine.lowercased() == "tesseract" ? "tesseract" : "vision"
+        let rawPref = settings.preferredOCREngine.lowercased()
+        let preferred = rawPref == "tesseract" ? "tesseract" : (rawPref == "hybrid" ? "hybrid" : "vision")
+        let resolvedOMLXOCRModel: String = {
+            guard preferred == "hybrid" else { return "" }
+            let configured = settings.ocrVerificationModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !configured.isEmpty { return configured }
+            if let paddle = aiModels.first(where: { $0.id.lowercased().contains("paddleocr") }) {
+                return paddle.id
+            }
+            if let glm = aiModels.first(where: { $0.id.lowercased().contains("glm-ocr") }) {
+                return glm.id
+            }
+            return ""
+        }()
         let tessLang = Self.tesseractLanguage(from: settings.ocrLanguages)
         let visionLangKey = settings.ocrLanguages.joined(separator: "+")
         let prep = settings.ocrPreprocess
         let dpi = max(72, settings.ocrDPI)
 
         ocrProgress = (0, targets.count)
-        log(.info, "OCR", "Starting \(preferred == "tesseract" ? "Tesseract" : "Apple Vision") OCR on \(targets.count) page(s) at \(dpi) DPI")
+        let engineLabel = preferred == "tesseract"
+            ? "Tesseract"
+            : (preferred == "hybrid" && !resolvedOMLXOCRModel.isEmpty ? "Hybrid (Apple Vision + \(resolvedOMLXOCRModel))" : "Apple Vision")
+        log(.info, "OCR", "Starting \(engineLabel) OCR on \(targets.count) page(s) at \(dpi) DPI")
 
         for (index, pageNumber) in targets.enumerated() {
             if Task.isCancelled { break }
             guard let page = document.page(at: pageNumber - 1) else { continue }
             progressMessage = "OCR page \(pageNumber) of \(targets.count)"
 
-            let langKey = preferred == "tesseract" ? tessLang : visionLangKey
+            let langKey = preferred == "tesseract"
+                ? tessLang
+                : (resolvedOMLXOCRModel.isEmpty ? visionLangKey : "\(visionLangKey)+\(resolvedOMLXOCRModel)")
             if !forceRefresh,
                let cached = await WorkspaceManager.shared.cachedOCR(
                 sha256: info.sha256,
@@ -496,7 +523,7 @@ final class AppState: ObservableObject {
             }
 
             do {
-                let result: OCRPageResult
+                var result: OCRPageResult
                 if preferred == "tesseract" {
                     result = try await runTesseractFirst(
                         page: page, pageNumber: pageNumber, url: url,
@@ -507,6 +534,22 @@ final class AppState: ObservableObject {
                         page: page, pageNumber: pageNumber, url: url,
                         tessLang: tessLang, dpi: dpi, prep: prep
                     )
+                    if preferred == "hybrid" && !resolvedOMLXOCRModel.isEmpty {
+                        let omlxClient = OMLXClient(config: settings.ai, localOnly: settings.localOnlyNetworking)
+                        let refined = await ocrService.refineWithOMLX(
+                            result: result,
+                            page: page,
+                            dpi: CGFloat(dpi),
+                            preprocessOptions: prep,
+                            maxMegapixels: settings.maxImageMegapixels,
+                            model: resolvedOMLXOCRModel,
+                            client: omlxClient
+                        )
+                        result = refined.result
+                        if refined.refinedCount > 0 {
+                            log(.info, "OCR", "Page \(pageNumber): \(resolvedOMLXOCRModel) verified/corrected \(refined.refinedCount) numeric line(s)")
+                        }
+                    }
                 }
                 ocrResults[pageNumber] = result
                 await WorkspaceManager.shared.saveOCR(

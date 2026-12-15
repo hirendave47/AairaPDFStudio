@@ -169,7 +169,18 @@ private struct PDFSettingsTab: View {
             Section("OCR") {
                 Picker("Preferred engine", selection: binding(\.preferredOCREngine)) {
                     Text("Apple Vision (recommended)").tag("vision")
+                    Text("Hybrid: Apple Vision + oMLX OCR").tag("hybrid")
                     Text("Tesseract").tag("tesseract")
+                }
+                if state.settings.preferredOCREngine == "hybrid" {
+                    Picker("oMLX OCR model", selection: binding(\.ocrVerificationModel)) {
+                        Text("Auto (PaddleOCR-VL / GLM-OCR if available)").tag("")
+                        ForEach(state.aiModels) { model in
+                            Text(model.id).tag(model.id)
+                        }
+                    }
+                    Text("Apple Vision extracts exact bounding boxes; the oMLX OCR model verifies uncertain or garbled numeric cells.")
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
                 TextField("Languages (comma separated)", text: Binding(
                     get: { state.settings.ocrLanguages.joined(separator: ", ") },

@@ -374,6 +374,45 @@ actor OMLXClient {
 
     /// Streaming chat used for readable explanations (server-sent events), with
     /// automatic retry without `chat_template_kwargs` if rejected.
+    /// Deterministic single-image OCR transcription using a specialized oMLX OCR/VLM model
+    /// (e.g. PaddleOCR-VL-1.8-bf16 or GLM-OCR-bf16) at temperature 0.0.
+    func recognizeImageText(dataURL: String,
+                            model: String,
+                            prompt: String = "OCR:") async throws -> String {
+        guard let url = chatURL else {
+            throw EngineFailure(code: "invalid_url", message: "The oMLX base URL is invalid.", details: nil)
+        }
+        try validateEndpoint(url)
+        let body: [String: Any] = [
+            "model": model,
+            "messages": [
+                [
+                    "role": "user",
+                    "content": [
+                        ["type": "text", "text": prompt],
+                        ["type": "image_url", "image_url": ["url": dataURL]]
+                    ]
+                ]
+            ],
+            "temperature": 0.0,
+            "max_tokens": 256,
+            "stream": false
+        ]
+        let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        var request = authorizedRequest(url: url, timeout: 60)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = data
+        let sessionRef = session
+        return try await InferenceGate.shared.withPermit {
+            let (respData, response) = try await Self.executeData(request, on: sessionRef)
+            try Self.validate(response: response, data: respData)
+            let completion = try JSONDecoder().decode(ChatCompletion.self, from: respData)
+            let raw = completion.choices.first?.message.textContent ?? ""
+            return JSONExtraction.stripReasoningTags(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
     func streamChat(messages: [ChatMessage],
                     model: String? = nil,
                     onDelta: @escaping @Sendable (String) -> Void) async throws -> ChatResult {
