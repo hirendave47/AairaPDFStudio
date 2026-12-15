@@ -99,7 +99,7 @@ struct AppSettings: Codable, Equatable, Sendable {
     var renderDPI: Int = 120
     var outputQuality: Int = 92
     var compressionLevel: String = "lossless"
-    var maxConcurrentTasks: Int = 2
+    var maxConcurrentTasks: Int = 1
 
     // Storage & privacy
     var workingDirectory: String = ""
@@ -129,7 +129,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         renderDPI = (try? c.decode(Int.self, forKey: .renderDPI)) ?? 120
         outputQuality = (try? c.decode(Int.self, forKey: .outputQuality)) ?? 92
         compressionLevel = (try? c.decode(String.self, forKey: .compressionLevel)) ?? "lossless"
-        maxConcurrentTasks = (try? c.decode(Int.self, forKey: .maxConcurrentTasks)) ?? 2
+        maxConcurrentTasks = (try? c.decode(Int.self, forKey: .maxConcurrentTasks)) ?? 1
         workingDirectory = (try? c.decode(String.self, forKey: .workingDirectory)) ?? ""
         tempRetentionDays = (try? c.decode(Int.self, forKey: .tempRetentionDays)) ?? 7
         recordHistory = (try? c.decode(Bool.self, forKey: .recordHistory)) ?? true

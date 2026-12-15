@@ -234,6 +234,24 @@ actor OCRService {
                    dpi: CGFloat = 300,
                    preprocessOptions: OCRPreprocessOptions = OCRPreprocessOptions(),
                    maxMegapixels: Int = 100) async throws -> OCRPageResult {
+        try await InferenceGate.shared.withPermit {
+            try await self.recognizeUnlocked(
+                page: page,
+                pageNumber: pageNumber,
+                languages: languages,
+                dpi: dpi,
+                preprocessOptions: preprocessOptions,
+                maxMegapixels: maxMegapixels
+            )
+        }
+    }
+
+    private func recognizeUnlocked(page: PDFPage,
+                                   pageNumber: Int,
+                                   languages: [String],
+                                   dpi: CGFloat,
+                                   preprocessOptions: OCRPreprocessOptions,
+                                   maxMegapixels: Int) async throws -> OCRPageResult {
         let start = Date()
         let rawImage = try Self.rasterize(page: page, dpi: dpi, maxMegapixels: maxMegapixels)
         let image = Self.preprocess(rawImage, options: preprocessOptions)
@@ -360,6 +378,24 @@ actor OCRService {
                                 language: String = "eng",
                                 dpi: Int = 300,
                                 preprocessOptions: OCRPreprocessOptions = OCRPreprocessOptions()) async throws -> OCRPageResult {
+        try await InferenceGate.shared.withPermit {
+            try await self.recognizeWithTesseractUnlocked(
+                pdfPath: pdfPath,
+                pageNumber: pageNumber,
+                pythonExecutable: pythonExecutable,
+                language: language,
+                dpi: dpi,
+                preprocessOptions: preprocessOptions
+            )
+        }
+    }
+
+    private func recognizeWithTesseractUnlocked(pdfPath: String,
+                                              pageNumber: Int,
+                                              pythonExecutable: String,
+                                              language: String,
+                                              dpi: Int,
+                                              preprocessOptions: OCRPreprocessOptions) async throws -> OCRPageResult {
         let start = Date()
         var args: [String: JSONValue] = [
             "pages": .array([.int(pageNumber)]),

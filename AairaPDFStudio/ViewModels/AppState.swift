@@ -499,14 +499,17 @@ final class AppState: ObservableObject {
             : (preferred == "hybrid" && !resolvedOMLXOCRModel.isEmpty ? "Hybrid (Apple Vision + \(resolvedOMLXOCRModel))" : "Apple Vision")
         log(.info, "OCR", "Starting \(engineLabel) OCR on \(targets.count) page(s) at \(dpi) DPI")
 
+        var pagesToRefine: [Int] = []
+        let langKey = preferred == "tesseract"
+            ? tessLang
+            : (resolvedOMLXOCRModel.isEmpty ? visionLangKey : "\(visionLangKey)+\(resolvedOMLXOCRModel)")
+
+        // Phase 1: Run Apple Vision (or Tesseract) strictly sequentially across all pages first.
         for (index, pageNumber) in targets.enumerated() {
             if Task.isCancelled { break }
             guard let page = document.page(at: pageNumber - 1) else { continue }
             progressMessage = "OCR page \(pageNumber) of \(targets.count)"
 
-            let langKey = preferred == "tesseract"
-                ? tessLang
-                : (resolvedOMLXOCRModel.isEmpty ? visionLangKey : "\(visionLangKey)+\(resolvedOMLXOCRModel)")
             if !forceRefresh,
                let cached = await WorkspaceManager.shared.cachedOCR(
                 sha256: info.sha256,
@@ -523,7 +526,7 @@ final class AppState: ObservableObject {
             }
 
             do {
-                var result: OCRPageResult
+                let result: OCRPageResult
                 if preferred == "tesseract" {
                     result = try await runTesseractFirst(
                         page: page, pageNumber: pageNumber, url: url,
@@ -535,39 +538,62 @@ final class AppState: ObservableObject {
                         tessLang: tessLang, dpi: dpi, prep: prep
                     )
                     if preferred == "hybrid" && !resolvedOMLXOCRModel.isEmpty {
-                        let omlxClient = OMLXClient(config: settings.ai, localOnly: settings.localOnlyNetworking)
-                        let refined = await ocrService.refineWithOMLX(
-                            result: result,
-                            page: page,
-                            dpi: CGFloat(dpi),
-                            preprocessOptions: prep,
-                            maxMegapixels: settings.maxImageMegapixels,
-                            model: resolvedOMLXOCRModel,
-                            client: omlxClient
-                        )
-                        result = refined.result
-                        if refined.refinedCount > 0 {
-                            log(.info, "OCR", "Page \(pageNumber): \(resolvedOMLXOCRModel) verified/corrected \(refined.refinedCount) numeric line(s)")
-                        }
+                        pagesToRefine.append(pageNumber)
                     }
                 }
                 ocrResults[pageNumber] = result
-                await WorkspaceManager.shared.saveOCR(
-                    result,
-                    sha256: info.sha256,
-                    engine: preferred,
-                    dpi: dpi,
-                    languageKey: langKey,
-                    preprocessKey: prep.cacheKey
-                )
-                log(.success, "OCR",
-                    "Page \(pageNumber): \(result.lines.count) lines · confidence \(String(format: "%.2f", result.averageConfidence)) · \(result.engineDisplayName)")
+                if !pagesToRefine.contains(pageNumber) {
+                    await WorkspaceManager.shared.saveOCR(
+                        result,
+                        sha256: info.sha256,
+                        engine: preferred,
+                        dpi: dpi,
+                        languageKey: langKey,
+                        preprocessKey: prep.cacheKey
+                    )
+                    log(.success, "OCR",
+                        "Page \(pageNumber): \(result.lines.count) lines · confidence \(String(format: "%.2f", result.averageConfidence)) · \(result.engineDisplayName)")
+                }
             } catch is CancellationError {
                 break
             } catch {
                 log(.error, "OCR", "Page \(pageNumber) failed: \(error.localizedDescription)")
             }
             ocrProgress = (index + 1, targets.count)
+        }
+
+        // Phase 2: Only after Apple Vision finishes, run oMLX OCR verification sequentially (one model at a time).
+        if preferred == "hybrid", !resolvedOMLXOCRModel.isEmpty, !pagesToRefine.isEmpty {
+            let omlxClient = OMLXClient(config: settings.ai, localOnly: settings.localOnlyNetworking)
+            for pageNumber in pagesToRefine {
+                if Task.isCancelled { break }
+                guard let page = document.page(at: pageNumber - 1),
+                      let baseResult = ocrResults[pageNumber] else { continue }
+                progressMessage = "Verifying page \(pageNumber) numbers with \(resolvedOMLXOCRModel)…"
+                let refined = await ocrService.refineWithOMLX(
+                    result: baseResult,
+                    page: page,
+                    dpi: CGFloat(dpi),
+                    preprocessOptions: prep,
+                    maxMegapixels: settings.maxImageMegapixels,
+                    model: resolvedOMLXOCRModel,
+                    client: omlxClient
+                )
+                ocrResults[pageNumber] = refined.result
+                await WorkspaceManager.shared.saveOCR(
+                    refined.result,
+                    sha256: info.sha256,
+                    engine: preferred,
+                    dpi: dpi,
+                    languageKey: langKey,
+                    preprocessKey: prep.cacheKey
+                )
+                if refined.refinedCount > 0 {
+                    log(.info, "OCR", "Page \(pageNumber): \(resolvedOMLXOCRModel) verified/corrected \(refined.refinedCount) numeric line(s)")
+                }
+                log(.success, "OCR",
+                    "Page \(pageNumber): \(refined.result.lines.count) lines · confidence \(String(format: "%.2f", refined.result.averageConfidence)) · \(refined.result.engineDisplayName)")
+            }
         }
     }
 
