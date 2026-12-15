@@ -54,7 +54,7 @@ actor InferenceGate {
 
 /// Client for the locally hosted oMLX OpenAI-compatible server.
 actor OMLXClient {
-    private static let defaultTimeout: TimeInterval = 180
+    private static let defaultTimeout: TimeInterval = 1800
     private var config: AIConfig
     private let session: URLSession
     private let localOnly: Bool
@@ -67,7 +67,7 @@ actor OMLXClient {
         } else {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = Self.defaultTimeout
-            configuration.timeoutIntervalForResource = Self.defaultTimeout
+            configuration.timeoutIntervalForResource = 3600
             configuration.waitsForConnectivity = false
             self.session = URLSession(configuration: configuration)
         }
