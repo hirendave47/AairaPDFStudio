@@ -143,12 +143,20 @@ def _sample_region_style(
                     inner.append((lum, r, g, b))
         if not border:
             return default
-        mid = len(border) // 2
-        bg_r = sorted(p[0] for p in border)[mid]
-        bg_g = sorted(p[1] for p in border)[mid]
-        bg_b = sorted(p[2] for p in border)[mid]
-        bg = (bg_r / 255.0, bg_g / 255.0, bg_b / 255.0)
+        # Exclude dark table gridlines/ink from border samples, then take the 80th percentile
+        # so slight scanner shadows don't produce gray/brownish patches.
+        paper_border = [p for p in border if (0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]) >= 170.0]
+        if paper_border:
+            border = paper_border
+        p80 = min(len(border) - 1, int(len(border) * 0.80))
+        bg_r = sorted(p[0] for p in border)[p80]
+        bg_g = sorted(p[1] for p in border)[p80]
+        bg_b = sorted(p[2] for p in border)[p80]
         bg_lum = 0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b
+        if bg_lum >= 225.0 and (max(bg_r, bg_g, bg_b) - min(bg_r, bg_g, bg_b)) <= 20:
+            bg = (1.0, 1.0, 1.0)
+        else:
+            bg = (bg_r / 255.0, bg_g / 255.0, bg_b / 255.0)
 
         fg = (0.08, 0.08, 0.08) if bg_lum >= 128.0 else (0.95, 0.95, 0.95)
         is_bold = False
