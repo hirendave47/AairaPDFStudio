@@ -1026,4 +1026,163 @@ final class AairaPDFStudioTests: XCTestCase {
         XCTAssertTrue(searchPayload.contains("ocr_fuzzy"))
         XCTAssertTrue(searchPayload.contains("1,182,20"))
     }
+
+    func testCoreTextTypographyMetricsCurrencyFallbackAndLayoutFit() {
+        for weight in TextStyle.Weight.allCases {
+            let style = TextStyle(name: "w-\(weight.rawValue)", weight: weight, fontSize: 10.0, lineHeight: 13.5)
+            let metrics = TypographyService.metrics(for: style)
+            XCTAssertGreaterThan(metrics.ascender, 0)
+            XCTAssertGreaterThan(metrics.naturalLineHeight, 10.0)
+            let width = TypographyService.measureWidth("₹1,30,915.25", style: style)
+            XCTAssertGreaterThan(width, 20.0)
+        }
+
+        let narrowCell = LayoutContainer(
+            id: "cell-1",
+            kind: "table_cell",
+            page: 1,
+            bounds: [100, 100, 145, 115],
+            padding: LayoutPadding(top: 1.5, right: 2.0, bottom: 1.5, left: 2.0),
+            styleName: "table_numeric",
+            singleLine: true,
+            clipSafe: true
+        )
+        let okFit = TypographyService.evaluateFit("700.00", in: narrowCell, style: .tableNumeric, singleLine: true)
+        XCTAssertTrue(okFit.fits)
+        XCTAssertTrue(okFit.missingGlyphCharacters.isEmpty)
+
+        let overflowFit = TypographyService.evaluateFit(
+            "123,456,789,012.99 EXTRA",
+            in: narrowCell,
+            style: .tableNumeric,
+            singleLine: true
+        )
+        XCTAssertFalse(overflowFit.fits)
+        XCTAssertNotNil(overflowFit.reason)
+    }
+
+    func testSignedDocumentAndVisualMarkWarningsAndFontSizeValidation() {
+        let signedDoc = sampleDocument(pageCount: 1, signed: true)
+        var replaceOp = PlanOperation(id: "op-1", type: "replace_text")
+        replaceOp.page = 1
+        replaceOp.targetText = "100.00"
+        replaceOp.replacementText = "200.00"
+
+        let signedIssues = ModificationPlanValidator.validate(
+            ModificationPlan(summary: "Edit signed", operations: [replaceOp]),
+            document: signedDoc,
+            ocrAvailable: true
+        )
+        XCTAssertTrue(signedIssues.contains { $0.severity == .warning && $0.message.contains("digital signature") })
+
+        var docWithMarks = sampleDocument(pageCount: 1, signed: false)
+        let mark = ProtectedRegion(
+            id: "vmark-1",
+            page: 1,
+            kind: "visual_signature",
+            bounds: [60, 700, 180, 760],
+            reason: "Authorised Signatory",
+            immutable: true
+        )
+        docWithMarks = PDFDocumentInfo(
+            path: docWithMarks.path,
+            fileSize: docWithMarks.fileSize,
+            sha256: docWithMarks.sha256,
+            pdfVersion: docWithMarks.pdfVersion,
+            pageCount: docWithMarks.pageCount,
+            pageSizeMixed: docWithMarks.pageSizeMixed,
+            documentClassification: docWithMarks.documentClassification,
+            hasTextLayer: docWithMarks.hasTextLayer,
+            hasImages: docWithMarks.hasImages,
+            totalTextLength: docWithMarks.totalTextLength,
+            pages: docWithMarks.pages,
+            fonts: docWithMarks.fonts,
+            formFields: docWithMarks.formFields,
+            bookmarks: docWithMarks.bookmarks,
+            metadata: docWithMarks.metadata,
+            permissions: docWithMarks.permissions,
+            signatures: PDFSignatureInfo(
+                hasSignatureFields: false,
+                signed: false,
+                fieldNames: [],
+                detail: nil,
+                visualMarks: [mark]
+            ),
+            encrypted: false,
+            pageTexts: docWithMarks.pageTexts,
+            secondaryVerification: nil,
+            protectedRegions: [mark]
+        )
+        let markIssues = ModificationPlanValidator.validate(
+            ModificationPlan(summary: "Edit stamped", operations: [replaceOp]),
+            document: docWithMarks,
+            ocrAvailable: true
+        )
+        XCTAssertTrue(markIssues.contains { $0.severity == .warning && $0.message.contains("Visual authorization marks") })
+
+        replaceOp.fontSize = -4.0
+        let badFontSizeIssues = ModificationPlanValidator.validate(
+            ModificationPlan(summary: "Bad font", operations: [replaceOp]),
+            document: sampleDocument(),
+            ocrAvailable: true
+        )
+        XCTAssertTrue(badFontSizeIssues.contains { $0.severity == .error && $0.message.contains("font_size") })
+    }
+
+    func testCategorizedValidationReportDecodingAndExportBlocking() throws {
+        let json = """
+        {
+          "status": "failed",
+          "export_blocked": true,
+          "page_count": 2,
+          "passed_count": 4,
+          "warning_count": 1,
+          "failed_count": 1,
+          "checks": [
+            {"id": "qpdf", "name": "QPDF", "category": "structural", "severity": "info", "status": "pass", "detail": "ok", "affected_pages": []},
+            {"id": "text_overflow", "name": "Text fits permitted containers", "category": "layout", "severity": "critical", "status": "fail", "detail": "Overflowed cell", "affected_pages": [1]},
+            {"id": "signature_invalidation", "name": "Signature check", "category": "integrity", "severity": "warning", "status": "warn", "detail": "Signed source invalidated", "affected_pages": [1, 2]}
+          ],
+          "categories": {
+            "layout": {"status": "failed", "passed_count": 0, "warning_count": 0, "failed_count": 1, "critical_count": 1, "affected_pages": [1]}
+          }
+        }
+        """
+        let report = try JSONDecoder().decode(ValidationReport.self, from: Data(json.utf8))
+        XCTAssertTrue(report.failed)
+        XCTAssertFalse(report.passed)
+        XCTAssertEqual(report.exportBlocked, true)
+        XCTAssertEqual(report.checks(in: .layout).count, 1)
+        XCTAssertEqual(report.checks(in: .layout).first?.affectedPagesLabel, "Page 1")
+        XCTAssertEqual(report.checks(in: .integrity).first?.affectedPagesLabel, "Pages 1, 2")
+        XCTAssertEqual(report.categories?["layout"]?.criticalCount, 1)
+    }
+
+    func testPythonEnvironmentPrependsVenvBinToPath() {
+        let env = PythonBridge.pythonEnvironment(for: "/Users/test/Library/Application Support/AairaPDFStudio/python-env/bin/python")
+        let path = env["PATH"] ?? ""
+        XCTAssertTrue(path.hasPrefix("/Users/test/Library/Application Support/AairaPDFStudio/python-env/bin:"))
+        XCTAssertTrue(path.contains("/opt/homebrew/bin"))
+        XCTAssertEqual(env["PYTHONIOENCODING"], "utf-8")
+        XCTAssertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+    }
+
+    func testVirtualEnvHealthCheckDetectsBrokenExecutable() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aaira-broken-venv-\(UUID().uuidString)", isDirectory: true)
+        let binDir = tempDir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let brokenPython = binDir.appendingPathComponent("python")
+        try "#!/bin/sh\nexit 1\n".write(to: brokenPython, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: brokenPython.path)
+
+        let healthy = await PythonBridge.isVirtualEnvHealthy(pythonExecutable: brokenPython.path)
+        XCTAssertFalse(healthy)
+
+        XCTAssertTrue(DependencyManager.isPythonSupported("Python 3.14.2"))
+        XCTAssertTrue(DependencyManager.isPythonSupported("Python 3.15.3"))
+        XCTAssertFalse(DependencyManager.isPythonSupported("Python 3.10.9"))
+    }
 }

@@ -101,6 +101,14 @@ actor PDFInspectionService {
         if resolvedInfo.encrypted {
             warnings.append("This document uses PDF encryption metadata; verify permissions before saving changes.")
         }
+        if resolvedInfo.signatures.signed {
+            warnings.append("This PDF is cryptographically signed. Modifying it will invalidate digital signatures in the new copy; the original signed file remains untouched.")
+        } else if resolvedInfo.signatures.hasSignatureFields {
+            warnings.append("This PDF contains digital signature fields. Modifying it may invalidate or affect signature verification.")
+        }
+        if resolvedInfo.signatures.hasVisualAuthorizationMarks {
+            warnings.append("Visual authorization mark(s) (signature, seal, or stamp) were detected. Materially altered records require fresh authorisation.")
+        }
         if resolvedInfo.pageSizeMixed {
             warnings.append("Pages use different dimensions; layout operations may look inconsistent.")
         }

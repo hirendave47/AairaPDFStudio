@@ -47,31 +47,39 @@ limits you should know before relying on it.
   streams.
 - Adding a searchable OCR layer (`add_searchable_text`) requires OCRmyPDF;
   without it the operation reports a warning and is skipped.
-- Font embedding is preserved, and newly inserted text maps bold/italic styles
-  to standard Base-14 font variants (Helvetica, Times, Courier) rather than
-  synthesizing or subsetting arbitrary embedded typefaces.
+- Font embedding is preserved. Newly inserted text uses system macOS fonts
+  (`Helvetica Neue`, `Avenir Next`, `Times New Roman`, `Courier New`, `SF Mono`)
+  via `fontTools` + PyMuPDF/ReportLab for Regular, Medium, Semibold, and Bold
+  weights with Unicode currency support (`₹`, `€`, `£`), falling back to
+  Base-14 fonts only when system fonts are unavailable.
 
 ## Verification
 
-- Structural checks use QPDF and Poppler (`pdfinfo`, `pdffonts`); if a tool is
-  missing the corresponding check is reported as a warning rather than a pass.
+- Structural checks use QPDF and Poppler (`pdfinfo`, `pdffonts`, `pdftoppm`); if
+  a tool is missing the corresponding check is reported as a warning rather than
+  a pass.
 - Visual comparison rasterises pages under a megapixel ceiling (so oversized
   pages scale DPI down proportionally) and generates connected diff regions (up
   to 32 per page) plus crimson overlay PNGs. Anti-aliasing and JPEG re-encoding
   can produce minor differences on untouched pages.
 - Structural similarity (SSIM) scores are optional and populated only when
-  `scikit-image` is installed in the Python environment (`ssim_available`).
-- Exported documents are blocked when verification fails, covering structure,
-  page count and sizes, absent/present text, cumulative rotations, unchanged-page
-  text hashes, calculation reconciliations, font readability, and rendering.
-  They are **not** a guarantee of legal or accounting correctness.
+  `scikit-image` is installed in the Python environment (`ssim_available`);
+  validation does not rely solely on whole-page SSIM and independently checks
+  text overflow, overlapping spans, table border crossings, missing glyphs,
+  font consistency, and unapproved pixel diffs.
+- Exported documents are blocked when any critical validation check fails across
+  the six validation categories (Structural, Semantic, Typography, Layout,
+  Financial, and Document Integrity). They are **not** a guarantee of legal or
+  accounting correctness.
 
 ## Signatures and official documents
 
-- Cryptographic signatures are detected and shown only as read-only inspection
-  metadata (no plan warnings, apply-time confirmation prompts, or post-edit
-  validation warnings). Existing signatures and stamps are never copied to
-  modified output.
+- Cryptographic signatures (`pdfsig` + PDF signature widgets) and visual
+  authorization marks/stamps are detected separately. Modifying a signed
+  document surfaces inspection warnings, plan warnings, apply-time
+  confirmation, and an integrity validation finding, while preserving the
+  original signed PDF untouched. Existing signatures and stamps are never
+  copied to modified output.
 - The app does not provide fresh digital signatures. Materially changed official
   documents should be re-authorised through the proper process; the tool produces
   transparent drafts, not signed originals.

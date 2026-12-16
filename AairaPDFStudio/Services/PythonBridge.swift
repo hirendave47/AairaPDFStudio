@@ -146,6 +146,47 @@ actor PythonBridge {
         return nil
     }
 
+    /// Builds a deterministic subprocess environment that prepends the active
+    /// Python executable's bin directory (e.g. `<venv>/bin`) to `PATH`.
+    static func pythonEnvironment(for pythonExecutable: String) -> [String: String] {
+        let execURL = URL(fileURLWithPath: pythonExecutable)
+        let binDir = execURL.deletingLastPathComponent().path
+        var pathComponents: [String] = []
+        if !binDir.isEmpty {
+            pathComponents.append(binDir)
+        }
+        pathComponents.append(contentsOf: [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin"
+        ])
+        var env: [String: String] = [
+            "PATH": pathComponents.joined(separator: ":"),
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1"
+        ]
+        let venvRoot = execURL.deletingLastPathComponent().deletingLastPathComponent()
+        let pyvenvCfg = venvRoot.appendingPathComponent("pyvenv.cfg").path
+        if FileManager.default.fileExists(atPath: pyvenvCfg) {
+            env["VIRTUAL_ENV"] = venvRoot.path
+        }
+        return env
+    }
+
+    static func isVirtualEnvHealthy(pythonExecutable: String) async -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: pythonExecutable) else { return false }
+        let result = try? await ProcessRunner.shared.run(
+            executable: pythonExecutable,
+            arguments: ["-c", "import sys, encodings; assert sys.version_info >= (3, 11)"],
+            timeout: 10,
+            environment: pythonEnvironment(for: pythonExecutable)
+        )
+        return result?.exitCode == 0 && result?.timedOut == false && result?.cancelled == false
+    }
+
     // MARK: - Requests
 
     func call(command: String,
@@ -176,7 +217,7 @@ actor PythonBridge {
             arguments: [script.path],
             input: json,
             timeout: timeout,
-            environment: ["PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"]
+            environment: Self.pythonEnvironment(for: pythonExecutable)
         )
 
         AppLogger.log(

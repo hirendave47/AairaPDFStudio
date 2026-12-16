@@ -120,10 +120,16 @@ struct PDFSignatureInfo: Codable, Hashable, Sendable {
     let signed: Bool
     let fieldNames: [String]
     let detail: String?
+    var visualMarks: [ProtectedRegion]? = nil
+
+    var hasVisualAuthorizationMarks: Bool {
+        !(visualMarks ?? []).isEmpty
+    }
 
     var summary: String {
         if signed { return "Digitally signed document" }
         if hasSignatureFields { return "Contains signature fields" }
+        if hasVisualAuthorizationMarks { return "No digital signature (visual stamp/signature detected)" }
         return "No digital signature"
     }
 }
@@ -150,6 +156,7 @@ struct PDFDocumentInfo: Codable, Identifiable, Hashable, Sendable {
     let encrypted: Bool
     let pageTexts: [String: String]?
     let secondaryVerification: PDFSecondaryVerification?
+    var protectedRegions: [ProtectedRegion]? = nil
 
     var fileSizeLabel: String {
         ByteCountFormatter.string(fromByteCount: Int64(fileSize), countStyle: .file)

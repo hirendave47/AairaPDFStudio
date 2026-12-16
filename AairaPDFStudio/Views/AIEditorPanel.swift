@@ -807,14 +807,36 @@ struct AIEditorPanel: View {
                         color: tint
                     )
                 }
+                if !verification.failures.isEmpty || !verification.warnings.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 4)], alignment: .leading, spacing: 4) {
+                        ForEach(ValidationCategory.allCases) { category in
+                            let catChecks = verification.checks(in: category)
+                            if !catChecks.isEmpty {
+                                let hasFail = catChecks.contains(where: \.isFailure)
+                                let hasWarn = catChecks.contains(where: \.isWarning)
+                                let badgeColor: Color = hasFail ? .red : (hasWarn ? .orange : .green)
+                                Badge(text: category.title, color: badgeColor)
+                            }
+                        }
+                    }
+                }
                 ForEach(verification.failures) { check in
-                    InfoBanner(text: "\(check.name): \(check.detail)", color: .red, icon: "xmark.octagon")
+                    let pageInfo = check.affectedPagesLabel.map { " · \($0)" } ?? ""
+                    InfoBanner(
+                        text: "[\(check.resolvedCategory.title)\(pageInfo)] \(check.name): \(check.detail)",
+                        color: .red,
+                        icon: "xmark.octagon"
+                    )
                 }
                 ForEach(verification.warnings) { check in
-                    InfoBanner(text: "\(check.name): \(check.detail)", color: .orange)
+                    let pageInfo = check.affectedPagesLabel.map { " · \($0)" } ?? ""
+                    InfoBanner(
+                        text: "[\(check.resolvedCategory.title)\(pageInfo)] \(check.name): \(check.detail)",
+                        color: .orange
+                    )
                 }
                 if verification.failed {
-                    Text("Export is disabled until verification passes.")
+                    Text("Export is blocked because critical validation check(s) failed.")
                         .font(.caption2)
                         .foregroundStyle(.red)
                 }

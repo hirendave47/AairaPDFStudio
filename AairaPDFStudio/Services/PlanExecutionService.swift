@@ -128,8 +128,11 @@ actor PlanExecutionService {
             .object([
                 "id": .string(check.checkID),
                 "name": .string(check.name),
+                "category": .string(check.resolvedCategory.rawValue),
+                "severity": .string(check.resolvedSeverity),
                 "status": .string(check.status),
-                "detail": .string(check.detail)
+                "detail": .string(check.detail),
+                "affected_pages": .array((check.affectedPages ?? []).map { .int($0) })
             ])
         }
         let iso = ISO8601DateFormatter()
@@ -142,6 +145,7 @@ actor PlanExecutionService {
             "page_count": .int(payload.pageCount),
             "verification": .object([
                 "status": .string(payload.verification?.status ?? "unknown"),
+                "export_blocked": .bool(payload.verification?.failed ?? false),
                 "passed_count": .int(payload.verification?.passedCount ?? payload.verification?.passes.count ?? 0),
                 "warning_count": .int(payload.verification?.warningCount ?? payload.verification?.warnings.count ?? 0),
                 "failed_count": .int(payload.verification?.failedCount ?? payload.verification?.failures.count ?? 0),
@@ -231,7 +235,8 @@ actor PlanExecutionService {
         }
         if let verification = payload.verification {
             for check in verification.failures {
-                failures.append("Verification failed (\(check.name)): \(check.detail)")
+                let pageTag = check.affectedPagesLabel.map { " (\($0))" } ?? ""
+                failures.append("[\(check.resolvedCategory.title.uppercased())] Verification failed (\(check.name)\(pageTag)): \(check.detail)")
             }
             for check in verification.warnings where check.name.hasPrefix("Text present") || check.name.hasPrefix("Text absent") {
                 failures.append("Verification warning (\(check.name)): \(check.detail)")

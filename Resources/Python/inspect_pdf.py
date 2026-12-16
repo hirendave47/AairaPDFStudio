@@ -9,6 +9,7 @@ import pymupdf
 
 from common import (EngineError, MAX_PAGE_COUNT_DEFAULT, MAX_PDF_BYTES_DEFAULT,
                     find_tool, resolve_pages, run_tool, sha256_file, validate_pdf_size)
+from layout_engine import detect_protected_regions
 
 MIN_TEXT_CHARS = 25
 
@@ -368,6 +369,17 @@ def inspect_document(path: str | Path, include_text: bool = True, max_text_chars
         metadata = {k: v for k, v in (doc.metadata or {}).items() if v}
         permissions = _permissions(doc, path_str)
         signatures = _signature_info(doc, path_str)
+        protected_regions: list[dict] = []
+        visual_marks: list[dict] = []
+        for idx in range(doc.page_count):
+            if pages[idx]["classification"] == "damaged":
+                continue
+            for region in detect_protected_regions(doc[idx], idx + 1):
+                entry = region.to_dict()
+                protected_regions.append(entry)
+                if region.kind != "cryptographic_signature":
+                    visual_marks.append(entry)
+        signatures["visual_marks"] = visual_marks
         pdf_version = doc.metadata.get("format") if doc.metadata else None
         page_count = doc.page_count
         encrypted = bool(doc.needs_pass or permissions.get("encrypted"))
@@ -392,6 +404,7 @@ def inspect_document(path: str | Path, include_text: bool = True, max_text_chars
         "metadata": metadata,
         "permissions": permissions,
         "signatures": signatures,
+        "protected_regions": protected_regions,
         "encrypted": encrypted,
     }
     if run_secondary:

@@ -170,8 +170,17 @@ enum HeadlessRunner {
             "output_size": result.outputSize,
             "page_count": result.pageCount,
             "verification": result.verification?.status ?? "unknown",
+            "export_blocked": !(result.verification?.passed ?? false),
             "checks": (result.verification?.checks ?? []).map {
-                ["name": $0.name, "status": $0.status, "detail": $0.detail]
+                [
+                    "id": $0.checkID,
+                    "name": $0.name,
+                    "category": $0.resolvedCategory.rawValue,
+                    "severity": $0.resolvedSeverity,
+                    "status": $0.status,
+                    "detail": $0.detail,
+                    "affected_pages": $0.affectedPages ?? []
+                ] as [String: Any]
             },
             "changed_pages": result.comparison?.changedPages ?? [],
             "operations": result.operations.map {

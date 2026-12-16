@@ -123,6 +123,33 @@ def rotated_mixed(path: Path) -> None:
     doc.close()
 
 
+def multipage_financial_summary(path: Path) -> None:
+    """Synthetic multi-page financial invoice with narrow cells, currency symbols, and CGST/SGST."""
+    from calculations import calculate_document
+    from table_layout import build_corrected_draft_pdf
+
+    items = [
+        {"description": f"Component Line #{i}", "quantity": 1, "unit_price": "12500.50",
+         "tax_rate": 18, "page": 1 if i <= 15 else 2}
+        for i in range(1, 28)
+    ]
+    calc = calculate_document({
+        "currency": "INR",
+        "tax_mode": "cgst_sgst",
+        "rounding": "line",
+        "round_off": True,
+        "items": items,
+    })
+    build_corrected_draft_pdf(
+        output_path=str(path),
+        title="Multi-Page Financial Summary Fixture",
+        subtitle="Synthetic unsigned fixture for regression testing",
+        notes="Includes narrow cells, ₹ currency formatting, and reconciled CGST/SGST.",
+        calc=calc,
+        source_page_count=2,
+    )
+
+
 def main() -> int:
     TARGET.mkdir(parents=True, exist_ok=True)
     text_report(TARGET / "sample-report.pdf")
@@ -132,6 +159,11 @@ def main() -> int:
     hybrid_document(TARGET / "sample-scanned-invoice.pdf", TARGET / "sample-hybrid.pdf")
     fillable_form(TARGET / "sample-form.pdf")
     encrypted_sample(TARGET / "sample-report.pdf", TARGET / "sample-encrypted.pdf")
+    try:
+        sys.path.insert(0, str(ROOT / "Resources" / "Python"))
+        multipage_financial_summary(TARGET / "sample-multipage-financial.pdf")
+    except Exception as exc:
+        print(f"Skipping multipage financial fixture: {exc}")
     print(f"Wrote fixtures to {TARGET}")
     return 0
 

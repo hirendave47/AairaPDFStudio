@@ -92,6 +92,25 @@ enum ModificationPlanValidator {
             ))
         }
 
+        let hasMutating = plan.operations.contains { OperationCatalog.definition(for: $0.type)?.mutating == true }
+        if hasMutating && (document.signatures.signed || document.signatures.hasSignatureFields) {
+            issues.append(.init(
+                severity: .warning,
+                message: "This document has digital signature(s). Applying mutating edits writes an unsigned modified copy and invalidates cryptographic signatures (the original signed PDF is preserved). Use generate_corrected_draft when a separate revision draft for fresh authorisation is needed.",
+                operationID: nil
+            ))
+        }
+        let hasContentOrFinancialEdit = plan.operations.contains {
+            ["replace_text", "remove_text", "redact_region", "add_text", "recalculate_totals"].contains($0.type)
+        }
+        if hasContentOrFinancialEdit && document.signatures.hasVisualAuthorizationMarks {
+            issues.append(.init(
+                severity: .warning,
+                message: "Visual authorization marks or stamps were detected. Do not reuse prior stamps to authorise materially changed amounts; issue a revision draft for fresh authorisation.",
+                operationID: nil
+            ))
+        }
+
         let scannedPageSet = Set(document.pages.filter { $0.classification == "scanned" }.map(\.number))
         let touchesScannedReplace = plan.operations.contains { op in
             guard op.type == "replace_text" else { return false }
@@ -237,6 +256,14 @@ enum ModificationPlanValidator {
             issues.append(.init(
                 severity: .error,
                 message: "Opacity must be between 0 and 1 (received \(opacity)).",
+                operationID: id
+            ))
+        }
+
+        if let fontSize = operation.fontSize, (!fontSize.isFinite || fontSize <= 0 || fontSize > 144) {
+            issues.append(.init(
+                severity: .error,
+                message: "font_size must be between 0 and 144 pt (received \(fontSize)).",
                 operationID: id
             ))
         }

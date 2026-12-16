@@ -16,7 +16,14 @@ from pathlib import Path
 import pymupdf
 
 from common import EngineError, find_tool, parse_color, resolve_pages, run_tool, sanitize_path
+from layout_engine import (
+    analyze_page_layout,
+    infer_column_typography,
+    resolve_permitted_region,
+)
+from layout_models import LayoutContainer, LayoutPadding, PageLayout
 from ocr_engine import locate_in_bbox_ocr, locate_text, ocr_available, ocr_page_lines
+import typography
 
 # ---------------------------------------------------------------------------
 # Registry metadata (also mirrored by the Swift OperationCatalog)
@@ -173,7 +180,8 @@ def _sample_region_style(
                 fg = (fg_r / 255.0, fg_g / 255.0, fg_b / 255.0)
             dark_count = sum(1 for item in inner if abs(item[0] - bg_lum) >= 50.0)
             ink_ratio = dark_count / max(1, len(inner))
-            is_bold = ink_ratio >= 0.23
+            # Require heavier stroke coverage (and avoid tiny tight boxes falsely reading as bold).
+            is_bold = ink_ratio >= 0.30 and (w >= 24 or len(inner) >= 240)
         return (bg, fg, is_bold)
     except Exception:
         return default
@@ -187,28 +195,31 @@ def _sample_region_colors(
     return (bg, fg)
 
 
-def _aligned_textbox(page_rect: pymupdf.Rect, rect: pymupdf.Rect, needed_width: float,
-                     fontsize: float, align: int, via_ocr: bool) -> pymupdf.Rect:
-    pad_x = 0.0 if via_ocr else 4.0
-    extra = 8.0 if via_ocr else 8.0
-    margin = 4.0 if via_ocr else 12.0
-    if align == 2:
-        x1 = min(page_rect.width - margin, rect.x1 + pad_x)
-        x0 = max(margin, min(rect.x0 - pad_x, x1 - needed_width - extra))
-    elif align == 1:
-        mid_x = (rect.x0 + rect.x1) / 2.0
-        half = max((rect.width / 2.0) + pad_x, (needed_width + extra) / 2.0)
-        x0 = max(margin, mid_x - half)
-        x1 = min(page_rect.width - margin, mid_x + half)
-    else:
-        x0 = max(margin, rect.x0 - (0.5 if via_ocr else 1.0))
-        x1 = min(page_rect.width - margin, max(rect.x1 + pad_x, x0 + needed_width + extra))
-    if via_ocr:
-        box_h = max(rect.height + 3.0, fontsize * 1.7)
-        y0 = max(0.0, rect.y0 + 1.2 - fontsize * 0.12)
-        return pymupdf.Rect(x0, y0, x1, y0 + box_h)
-    box_h = max(rect.height + 4.0, fontsize * 1.65)
-    return pymupdf.Rect(x0, rect.y0 - 1.0, x1, rect.y0 - 1.0 + box_h)
+def _get_page_layout(page: pymupdf.Page, page_number: int, context: dict) -> PageLayout:
+    """Return cached pre-edit PageLayout for ``page_number`` so table borders stay known."""
+    layouts = context.setdefault("pre_edit_layouts", {})
+    if page_number not in layouts:
+        ocr_sidecar = context.get("ocr_sidecar") or {}
+        layouts[page_number] = analyze_page_layout(page, page_number, ocr_lines=ocr_sidecar.get(page_number))
+    return layouts[page_number]
+
+
+def _record_placement(context: dict, entry: dict) -> None:
+    context.setdefault("layout_placements", []).append(entry)
+
+
+def _record_protected_touch(context: dict, layout: PageLayout, rect: pymupdf.Rect, op_id: str, op_type: str) -> None:
+    for region in layout.protected_regions:
+        rb = pymupdf.Rect(region.bounds)
+        if rect.intersects(rb):
+            context.setdefault("protected_touches", []).append({
+                "op_id": op_id,
+                "op_type": op_type,
+                "page": layout.page,
+                "region_id": region.id,
+                "kind": region.kind,
+                "reason": region.reason,
+            })
 
 
 def _update_ocr_sidecar(sidecar_lines: list[dict] | None, rects: list[pymupdf.Rect],
@@ -261,6 +272,7 @@ def remove_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
 
     for number in pages:
         page = doc[number - 1]
+        layout = _get_page_layout(page, number, context)
         found = locate_text(page, target, mode=mode, padding=padding, language=language,
                             preprocess=context.get("ocr_preprocess"),
                             precomputed_lines=ocr_sidecar.get(number))
@@ -271,6 +283,11 @@ def remove_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
             })
             continue
         rects = _rect_list(found["rects"])
+        for rect in rects:
+            _record_protected_touch(context, layout, rect, op.get("id") or "remove_text", "remove_text")
+            context.setdefault("approved_edit_regions", {}).setdefault(number, []).append(
+                [round(v, 2) for v in rect]
+            )
         pixel = (_is_scanned(page)
                  or found["source"] in ("ocr", "ocr_sidecar")
                  or bool(op.get("pixel_redaction", False)))
@@ -310,6 +327,11 @@ def redact_region(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     pages = _page_numbers(op, doc.page_count)
     for number in pages:
         page = doc[number - 1]
+        layout = _get_page_layout(page, number, context)
+        _record_protected_touch(context, layout, rects[0], op.get("id") or "redact_region", "redact_region")
+        context.setdefault("approved_edit_regions", {}).setdefault(number, []).append(
+            [round(v, 2) for v in rects[0]]
+        )
         page_fill = _sample_region_colors(page, rects[0])[0] if auto_fill else fill
         redact_rects(page, rects, fill=page_fill, pixel_redaction=pixel,
                      preserve_text=(pixel and bool(page.get_image_info())))
@@ -387,14 +409,79 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
             results.append({"page": number, "replaced": 0, "source": found["source"], "warning": warning})
             continue
 
+        layout = _get_page_layout(page, number, context)
         via_ocr = found["source"] in ("ocr", "ocr_sidecar") or not has_native_text
-        attributes = {} if via_ocr else _find_span_attributes(page, target)
         sampled = [_sample_region_style(page, rect) if via_ocr else ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), False)
                    for rect in rects]
+
+        # Capture native span attributes BEFORE redaction removes the original text spans.
+        native_attrs = [{} if via_ocr else _find_span_attributes(page, target, near_rect=rect) for rect in rects]
+
+        # Resolve permitted containers and column-consistent typography BEFORE erasing pixels.
+        col_cache = context.setdefault("column_styles", {})
+        resolved_items: list[tuple[pymupdf.Rect, LayoutContainer, dict, tuple[float, float, float], str, str, bool, float]] = []
+        explicit_font = op.get("font")
+        for rect, (bg, fg, is_bold), attrs in zip(rects, sampled, native_attrs):
+            _record_protected_touch(context, layout, rect, op.get("id") or "replace_text", "replace_text")
+            container = resolve_permitted_region(layout, rect, explicit_bbox=bbox_filter)
+            # If this is a scanned page and no table cell container was found via rules, still
+            # keep tight vertical safety around the target box while allowing explicit bbox bounds.
+            if not container.single_line and bbox_filter is not None and len(bbox_filter) == 4:
+                ex = [float(v) for v in bbox_filter]
+                container = LayoutContainer(
+                    id=container.id,
+                    kind=container.kind,
+                    page=number,
+                    bounds=(
+                        max(container.bounds[0], ex[0] - 1.5),
+                        max(container.bounds[1], ex[1] - 1.5),
+                        min(container.bounds[2], ex[2] + 1.5),
+                        min(container.bounds[3], ex[3] + 2.0),
+                    ),
+                    padding=LayoutPadding(top=1.0, right=1.5, bottom=1.0, left=1.5),
+                    style_name=container.style_name,
+                    single_line=("\n" not in replacement and (ex[3] - ex[1]) <= 24.0),
+                )
+
+            if explicit_font:
+                family, weight, italic = typography.normalize_family_and_weight(explicit_font)
+            elif not via_ocr and attrs.get("raw_font"):
+                family, weight, italic = typography.normalize_family_and_weight(attrs["raw_font"])
+            else:
+                family, weight, italic = "sans", ("bold" if is_bold else "regular"), False
+
+            col_key = (number, round(container.bounds[0], 0), round(container.bounds[2], 0))
+            if via_ocr and not explicit_font:
+                if col_key in col_cache and explicit_size is None:
+                    cached_size, cached_weight = col_cache[col_key]
+                    target_size = cached_size
+                    weight = cached_weight
+                else:
+                    col_size, col_weight = infer_column_typography(
+                        page, layout, rect, ocr_lines=precomputed, sample_style_fn=_sample_region_style
+                    )
+                    unpadded_h = max(4.0, rect.height - 2.0 * padding)
+                    target_size = explicit_size if explicit_size is not None else (
+                        col_size if col_size is not None else round(min(36.0, max(6.0, unpadded_h * 0.84)), 1)
+                    )
+                    if col_weight is not None:
+                        weight = col_weight
+                    if explicit_size is None:
+                        col_cache[col_key] = (target_size, weight)
+            else:
+                target_size = explicit_size if explicit_size is not None else float(attrs.get("size") or 10.0)
+
+            color = explicit_color if explicit_color is not None else (
+                fg if via_ocr else attrs.get("color", (0.0, 0.0, 0.0))
+            )
+            resolved_items.append((rect, container, attrs, color, family, weight, italic, target_size))
 
         for rect, (bg, _, _) in zip(rects, sampled):
             rect_fill = explicit_fill if explicit_fill is not None else bg
             page.add_redact_annot(rect, fill=rect_fill)
+            context.setdefault("approved_edit_regions", {}).setdefault(number, []).append(
+                [round(v, 2) for v in rect]
+            )
         redact_mode = pymupdf.PDF_REDACT_IMAGE_PIXELS if via_ocr else pymupdf.PDF_REDACT_IMAGE_NONE
         text_mode = getattr(pymupdf, "PDF_REDACT_TEXT_NONE", 1) if via_ocr else getattr(pymupdf, "PDF_REDACT_TEXT_REMOVE", 0)
         page.apply_redactions(images=redact_mode, text=text_mode)
@@ -402,55 +489,80 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
             context["rewrote_images"] = True
             _update_ocr_sidecar(precomputed, rects, replacement=replacement)
 
-        explicit_font = op.get("font")
-        base_fontname = _normalize_font(explicit_font or attributes.get("font"))
-        last_fontsize = explicit_size or float(attributes.get("size") or 10.0)
+        last_fontname = "helv"
+        last_fontsize = explicit_size or 10.0
         overflows = 0
-        for rect, (_, fg, is_bold) in zip(rects, sampled):
-            fontname = "hebo" if (via_ocr and not explicit_font and is_bold and base_fontname == "helv") else base_fontname
-            if explicit_size is not None:
-                fontsize = explicit_size
-            elif via_ocr:
-                unpadded_h = max(4.0, rect.height - 2.0 * padding)
-                fontsize = round(min(48.0, max(6.0, unpadded_h * 0.86)), 1)
-            else:
-                fontsize = float(attributes.get("size") or 10.0)
+        layout_failures: list[str] = []
+        op_id = op.get("id") or "replace_text"
 
-            needed_width = pymupdf.get_text_length(replacement, fontname=fontname, fontsize=fontsize)
-            if via_ocr and explicit_size is None and needed_width > rect.width + 4.0:
-                ratio = max(0.75, (rect.width + 3.0) / max(1.0, needed_width))
-                fontsize = round(max(6.0, fontsize * ratio), 1)
-                needed_width = pymupdf.get_text_length(replacement, fontname=fontname, fontsize=fontsize)
-
-            color = explicit_color if explicit_color is not None else (
-                fg if via_ocr else attributes.get("color", (0.0, 0.0, 0.0))
+        for rect, container, _, color, family, weight, italic, target_size in resolved_items:
+            font = typography.resolve_font(family=family, weight=weight, italic=italic, text=replacement)
+            font_key = typography.ensure_page_font(page, font)
+            fit = typography.fit_text_in_container(
+                replacement,
+                container=container,
+                font=font,
+                target_font_size=target_size,
+                align=align,
+                allow_shrink=(explicit_size is None),
+                min_font_size=5.5,
+                single_line=container.single_line or ("\n" not in replacement and container.bounds[3] - container.bounds[1] <= 24.0),
             )
-            box = _aligned_textbox(page.rect, rect, needed_width, fontsize, align, via_ocr=via_ocr)
-            remaining = page.insert_textbox(box, replacement, fontsize=fontsize, fontname=fontname,
-                                            color=color, align=align)
-            if remaining < 0 and explicit_size is None and fontsize > 6.0:
-                shrunk = round(max(5.5, fontsize * 0.85), 1)
-                box = _aligned_textbox(page.rect, rect,
-                                       pymupdf.get_text_length(replacement, fontname=fontname, fontsize=shrunk),
-                                       shrunk, align, via_ocr=via_ocr)
-                remaining = page.insert_textbox(box, replacement, fontsize=shrunk, fontname=fontname,
-                                                color=color, align=align)
-                fontsize = shrunk
-            if remaining < 0:
+            context.setdefault("approved_edit_regions", {}).setdefault(number, []).append(
+                [round(v, 2) for v in fit.box]
+            )
+            remaining = page.insert_textbox(
+                fit.box,
+                replacement,
+                fontsize=fit.font_size,
+                fontname=font_key,
+                color=color,
+                align=align,
+            )
+            placed_ok = bool(fit.fits and remaining >= 0 and not fit.missing_glyphs)
+            failure_reason = fit.reason
+            if remaining < 0 and not failure_reason:
+                failure_reason = f"PyMuPDF insert_textbox overflowed (remaining={remaining:.2f})"
+            if not placed_ok:
                 overflows += 1
-            last_fontsize = fontsize
+                if failure_reason:
+                    layout_failures.append(failure_reason)
+
+            _record_placement(context, {
+                "op_id": op_id,
+                "op_type": "replace_text",
+                "page": number,
+                "text": replacement,
+                "container_id": container.id,
+                "container_kind": container.kind,
+                "container_bounds": [round(v, 2) for v in container.bounds],
+                "draw_box": [round(v, 2) for v in fit.box],
+                "column_key": f"p{number}:{int(round(container.bounds[0]))}-{int(round(container.bounds[2]))}",
+                "font_family": font.family,
+                "font_weight": font.weight,
+                "font_size": round(fit.font_size, 2),
+                "target_font_size": round(target_size, 2),
+                "fits": placed_ok,
+                "remaining": round(float(remaining), 2),
+                "wrapped": fit.wrapped,
+                "missing_glyphs": fit.missing_glyphs,
+                "reason": failure_reason,
+            })
+            last_fontname = font.base14
+            last_fontsize = fit.font_size
 
         context["mutated"] = True
         entry = {
             "page": number,
             "replaced": len(rects),
-            "font": fontname,
+            "font": last_fontname,
             "font_size": last_fontsize,
             "source": found["source"],
             "pixel_redaction": via_ocr,
+            "overflows": overflows,
         }
         if overflows:
-            entry["warning"] = f"{overflows} replacement box(es) clipped; adjust font_size"
+            entry["warning"] = "; ".join(layout_failures[:2]) or f"{overflows} replacement box(es) overflowed/clipped"
         results.append(entry)
 
     total = sum(item.get("replaced", 0) for item in results)
@@ -463,24 +575,33 @@ def replace_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     }
 
 
-def _find_span_attributes(page: pymupdf.Page, target: str) -> dict:
+def _find_span_attributes(page: pymupdf.Page, target: str, near_rect: pymupdf.Rect | None = None) -> dict:
     attributes: dict = {}
     try:
         page_dict = page.get_text("dict")
     except Exception:
         return attributes
     needle = target.lower()
+    fallback: dict = {}
     for block in page_dict.get("blocks", []):
         for line in block.get("lines", []):
             for span in line.get("spans", []):
                 if needle in span.get("text", "").lower():
-                    attributes = {
+                    attrs = {
                         "size": span.get("size"),
                         "font": _map_font(span.get("font", "")),
+                        "raw_font": span.get("font", ""),
                         "color": _int_to_rgb(span.get("color", 0)),
                     }
-                    return attributes
-    return attributes
+                    if near_rect is not None:
+                        srect = pymupdf.Rect(span.get("bbox", [0, 0, 0, 0]))
+                        if srect.intersects(near_rect + (-2.0, -2.0, 2.0, 2.0)):
+                            return attrs
+                        if not fallback:
+                            fallback = attrs
+                    else:
+                        return attrs
+    return fallback or attributes
 
 
 def _map_font(name: str) -> str:
@@ -525,42 +646,90 @@ def add_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     rect = _rect_list([op["bbox"]])[0] if op.get("bbox") else None
     explicit_size = float(op["font_size"]) if op.get("font_size") else None
     color = parse_color(op.get("color"), (0.0, 0.0, 0.0))
-    fontname = _normalize_font(op.get("font"))
+    family, weight, italic = typography.normalize_family_and_weight(op.get("font"))
+    font = typography.resolve_font(family=family, weight=weight, italic=italic, text=text)
     align = int(op.get("align", 0))
+    op_id = op.get("id") or "add_text"
     overflows = 0
+    failure_reasons: list[str] = []
     for number in pages:
         page = doc[number - 1]
-        if explicit_size is not None:
-            fontsize = explicit_size
-            box = rect or pymupdf.Rect(72, 72, page.rect.width - 72, page.rect.height - 72)
-            if box.y1 - box.y0 < fontsize * 1.6:
-                box = pymupdf.Rect(box.x0, box.y0, box.x1, box.y0 + fontsize * 1.7)
-        elif rect is not None:
-            fontsize = round(min(18.0, max(5.5, rect.height * 0.85)), 1)
-            needed_width = pymupdf.get_text_length(text, fontname=fontname, fontsize=fontsize)
-            if needed_width > max(1.0, rect.width):
-                ratio = max(0.60, rect.width / needed_width)
-                fontsize = round(max(5.5, fontsize * ratio), 1)
-                needed_width = pymupdf.get_text_length(text, fontname=fontname, fontsize=fontsize)
-            box = _aligned_textbox(page.rect, rect, needed_width, fontsize, align, via_ocr=True)
+        layout = _get_page_layout(page, number, context)
+        font_key = typography.ensure_page_font(page, font)
+        if rect is not None:
+            _record_protected_touch(context, layout, rect, op_id, "add_text")
+            resolved = resolve_permitted_region(layout, rect, explicit_bbox=[rect.x0, rect.y0, rect.x1, rect.y1])
+            # Clamp to the explicit bbox (bounded by any table rules).
+            bounds = (
+                max(resolved.bounds[0], rect.x0),
+                max(resolved.bounds[1], rect.y0),
+                min(resolved.bounds[2], rect.x1),
+                min(resolved.bounds[3], rect.y1),
+            )
+            if bounds[2] <= bounds[0] + 2.0 or bounds[3] <= bounds[1] + 2.0:
+                bounds = (rect.x0, rect.y0, rect.x1, rect.y1)
+            is_single = ("\n" not in text and (bounds[3] - bounds[1]) <= 22.0)
+            container = LayoutContainer(
+                id=f"p{number}-add-box",
+                kind="table_cell" if resolved.kind == "table_cell" else "annotation",
+                page=number,
+                bounds=bounds,
+                padding=LayoutPadding(top=0.5, right=1.0, bottom=0.5, left=1.0),
+                single_line=is_single,
+            )
+            target_size = explicit_size if explicit_size is not None else round(min(18.0, max(5.5, rect.height * 0.85)), 1)
         else:
-            fontsize = 11.0
-            box = pymupdf.Rect(72, 72, page.rect.width - 72, page.rect.height - 72)
-        remaining = page.insert_textbox(box, text, fontsize=fontsize, fontname=fontname, color=color, align=align)
-        if remaining < 0 and explicit_size is None and rect is not None:
-            needed = pymupdf.get_text_length(text, fontname=fontname, fontsize=fontsize)
-            fit_box = _aligned_textbox(page.rect, rect, needed, fontsize, align, via_ocr=True)
-            remaining = page.insert_textbox(fit_box, text, fontsize=fontsize, fontname=fontname, color=color, align=align)
-            if remaining < 0 and fontsize > 5.5:
-                shrunk = round(max(5.5, fontsize * 0.8), 1)
-                fit_box = _aligned_textbox(
-                    page.rect, rect,
-                    pymupdf.get_text_length(text, fontname=fontname, fontsize=shrunk),
-                    shrunk, align, via_ocr=True
-                )
-                remaining = page.insert_textbox(fit_box, text, fontsize=shrunk, fontname=fontname, color=color, align=align)
-        if remaining < 0:
+            container = LayoutContainer(
+                id=f"p{number}-add-body",
+                kind="page_body",
+                page=number,
+                bounds=(72.0, 72.0, max(80.0, page.rect.width - 72.0), max(80.0, page.rect.height - 72.0)),
+                padding=LayoutPadding(top=2.0, right=2.0, bottom=2.0, left=2.0),
+                single_line=False,
+            )
+            target_size = explicit_size if explicit_size is not None else 11.0
+
+        fit = typography.fit_text_in_container(
+            text,
+            container=container,
+            font=font,
+            target_font_size=target_size,
+            align=align,
+            allow_shrink=(explicit_size is None and rect is not None),
+            min_font_size=5.5,
+            single_line=container.single_line,
+        )
+        context.setdefault("approved_edit_regions", {}).setdefault(number, []).append(
+            [round(v, 2) for v in fit.box]
+        )
+        remaining = page.insert_textbox(fit.box, text, fontsize=fit.font_size, fontname=font_key, color=color, align=align)
+        placed_ok = bool(fit.fits and remaining >= 0 and not fit.missing_glyphs)
+        reason = fit.reason
+        if remaining < 0 and not reason:
+            reason = f"PyMuPDF insert_textbox overflowed (remaining={remaining:.2f})"
+        if not placed_ok:
             overflows += 1
+            if reason:
+                failure_reasons.append(reason)
+        _record_placement(context, {
+            "op_id": op_id,
+            "op_type": "add_text",
+            "page": number,
+            "text": text,
+            "container_id": container.id,
+            "container_kind": container.kind,
+            "container_bounds": [round(v, 2) for v in container.bounds],
+            "draw_box": [round(v, 2) for v in fit.box],
+            "font_family": font.family,
+            "font_weight": font.weight,
+            "font_size": round(fit.font_size, 2),
+            "target_font_size": round(target_size, 2),
+            "fits": placed_ok,
+            "remaining": round(float(remaining), 2),
+            "wrapped": fit.wrapped,
+            "missing_glyphs": fit.missing_glyphs,
+            "reason": reason,
+        })
     context["mutated"] = True
     return {
         "status": "warning" if overflows else "ok",
@@ -569,7 +738,7 @@ def add_text(doc: pymupdf.Document, op: dict, context: dict) -> dict:
             if overflows else f"Added text on {len(pages)} page(s)"
         ),
         "pages": pages,
-        "details": {"text": text, "font": fontname, "overflows": overflows},
+        "details": {"text": text, "font": font.base14, "overflows": overflows, "reasons": failure_reasons},
     }
 
 
@@ -585,10 +754,14 @@ def add_page_numbers(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     template = op.get("format", "{page}")
     color = parse_color(op.get("color"), (0.3, 0.3, 0.3))
     total = doc.page_count
+    op_id = op.get("id") or "add_page_numbers"
+    overflows = 0
     for offset, number in enumerate(pages):
         page = doc[number - 1]
         label = template.replace("{page}", str(start + offset)).replace("{total}", str(total))
-        width = pymupdf.get_text_length(label, fontname="helv", fontsize=fontsize)
+        font = typography.resolve_font(family="sans", weight="regular", text=label)
+        font_key = typography.ensure_page_font(page, font)
+        width = font.text_width(label, fontsize)
         y = (page.rect.height - margin) if "bottom" in position else margin
         if "left" in position:
             x = margin
@@ -596,10 +769,36 @@ def add_page_numbers(doc: pymupdf.Document, op: dict, context: dict) -> dict:
             x = page.rect.width - margin - width
         else:
             x = (page.rect.width - width) / 2
-        page.insert_text((x, y), label, fontsize=fontsize, fontname="helv", color=color)
+        rc = page.insert_text((x, y), label, fontsize=fontsize, fontname=font_key, color=color)
+        in_bounds = (x >= 2.0 and x + width <= page.rect.width - 2.0 and 2.0 <= y <= page.rect.height - 2.0 and rc >= 0)
+        if not in_bounds:
+            overflows += 1
+        draw_box = [round(x, 2), round(y - fontsize, 2), round(x + width, 2), round(y + 2.0, 2)]
+        context.setdefault("approved_edit_regions", {}).setdefault(number, []).append(draw_box)
+        _record_placement(context, {
+            "op_id": op_id,
+            "op_type": "add_page_numbers",
+            "page": number,
+            "text": label,
+            "container_id": f"p{number}-page-number",
+            "container_kind": "footer" if "bottom" in position else "header",
+            "container_bounds": [round(margin, 2), round(margin / 2.0, 2),
+                                 round(page.rect.width - margin, 2), round(page.rect.height - margin / 2.0, 2)],
+            "draw_box": draw_box,
+            "font_family": font.family,
+            "font_weight": font.weight,
+            "font_size": round(fontsize, 2),
+            "fits": in_bounds,
+            "remaining": float(rc),
+            "wrapped": False,
+            "missing_glyphs": font.has_all_glyphs(label),
+            "reason": None if in_bounds else "Page number falls outside printable page margins",
+        })
     context["mutated"] = True
-    return {"status": "ok", "message": f"Numbered {len(pages)} page(s)", "pages": pages,
-            "details": {"position": position, "start": start}}
+    return {"status": "warning" if overflows else "ok",
+            "message": f"Numbered {len(pages)} page(s)" + (f" ({overflows} out of bounds)" if overflows else ""),
+            "pages": pages,
+            "details": {"position": position, "start": start, "overflows": overflows}}
 
 
 @operation("add_watermark")
@@ -610,17 +809,21 @@ def add_watermark(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     opacity = float(op.get("opacity", 0.18))
     rotation = float(op.get("rotation", 45))
     color = parse_color(op.get("color"), (0.6, 0.6, 0.6))
+    font = typography.resolve_font(family="sans", weight="bold", text=text)
     for number in pages:
         page = doc[number - 1]
         writer = pymupdf.TextWriter(page.rect)
-        width = pymupdf.get_text_length(text, fontname="helv", fontsize=fontsize)
+        width = font.text_width(text, fontsize)
         point = pymupdf.Point((page.rect.width - width) / 2, page.rect.height / 2)
-        writer.append(point, text, fontsize=fontsize)
+        writer.append(point, text, font=font.pymupdf_font, fontsize=fontsize)
         morph = None
         if rotation:
             center = pymupdf.Point(page.rect.width / 2, page.rect.height / 2)
             morph = (center, pymupdf.Matrix(rotation))
         writer.write_text(page, color=color, opacity=opacity, morph=morph)
+        context.setdefault("approved_edit_regions", {}).setdefault(number, []).append(
+            [0.0, 0.0, round(page.rect.width, 2), round(page.rect.height, 2)]
+        )
     context["mutated"] = True
     return {"status": "ok", "message": f"Watermarked {len(pages)} page(s)", "pages": pages,
             "details": {"text": text, "opacity": opacity}}
@@ -636,19 +839,64 @@ def add_header_footer(doc: pymupdf.Document, op: dict, context: dict) -> dict:
     fontsize = float(op.get("font_size", 9))
     color = parse_color(op.get("color"), (0.25, 0.25, 0.25))
     margin = float(op.get("margin", 24))
+    op_id = op.get("id") or "add_header_footer"
+    overflows = 0
     for number in pages:
         page = doc[number - 1]
-        if header:
-            page.insert_textbox(pymupdf.Rect(margin, max(4, margin - 6), page.rect.width - margin,
-                                             margin + fontsize * 2),
-                                header, fontsize=fontsize, fontname="helv", color=color)
-        if footer:
-            page.insert_textbox(pymupdf.Rect(margin, page.rect.height - margin - fontsize * 1.4,
-                                             page.rect.width - margin, page.rect.height - margin + 4),
-                                footer, fontsize=fontsize, fontname="helv", color=color)
+        for kind, content, rect_coords in (
+            ("header", header, (margin, max(4.0, margin - 6.0), page.rect.width - margin, margin + fontsize * 2.0)),
+            ("footer", footer, (margin, page.rect.height - margin - fontsize * 1.6, page.rect.width - margin, page.rect.height - margin + 4.0)),
+        ):
+            if not content:
+                continue
+            font = typography.resolve_font(family="sans", weight="regular", text=content)
+            font_key = typography.ensure_page_font(page, font)
+            container = LayoutContainer(
+                id=f"p{number}-{kind}",
+                kind=kind,
+                page=number,
+                bounds=rect_coords,
+                padding=LayoutPadding(0.5, 1.0, 0.5, 1.0),
+                single_line=("\n" not in content),
+            )
+            fit = typography.fit_text_in_container(
+                content,
+                container=container,
+                font=font,
+                target_font_size=fontsize,
+                align=0,
+                allow_shrink=False,
+                single_line=container.single_line,
+            )
+            remaining = page.insert_textbox(fit.box, content, fontsize=fit.font_size, fontname=font_key, color=color)
+            ok = bool(fit.fits and remaining >= 0)
+            if not ok:
+                overflows += 1
+            context.setdefault("approved_edit_regions", {}).setdefault(number, []).append(
+                [round(v, 2) for v in fit.box]
+            )
+            _record_placement(context, {
+                "op_id": op_id,
+                "op_type": "add_header_footer",
+                "page": number,
+                "text": content,
+                "container_id": container.id,
+                "container_kind": kind,
+                "container_bounds": [round(v, 2) for v in container.bounds],
+                "draw_box": [round(v, 2) for v in fit.box],
+                "font_family": font.family,
+                "font_weight": font.weight,
+                "font_size": round(fit.font_size, 2),
+                "fits": ok,
+                "remaining": round(float(remaining), 2),
+                "wrapped": fit.wrapped,
+                "missing_glyphs": fit.missing_glyphs,
+                "reason": fit.reason if not ok else None,
+            })
     context["mutated"] = True
-    return {"status": "ok", "message": f"Header/footer added on {len(pages)} page(s)",
-            "pages": pages, "details": {"header": header, "footer": footer}}
+    return {"status": "warning" if overflows else "ok",
+            "message": f"Header/footer added on {len(pages)} page(s)" + (f" ({overflows} overflowed)" if overflows else ""),
+            "pages": pages, "details": {"header": header, "footer": footer, "overflows": overflows}}
 
 
 @operation("add_annotation")
@@ -1044,13 +1292,8 @@ def generate_corrected_draft(doc: pymupdf.Document, op: dict, context: dict) -> 
 
     Never copies existing cryptographic signatures, visual signatures, or stamps.
     """
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.lib.units import mm
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-
     from calculations import calculate_document
+    from table_layout import build_corrected_draft_pdf
 
     output = _job_output_path(op, context, "corrected-revision-draft.pdf")
     title = str(op.get("title") or "Corrected Revision Draft")
@@ -1060,71 +1303,28 @@ def generate_corrected_draft(doc: pymupdf.Document, op: dict, context: dict) -> 
                                            if op.get("items") else None)
     calc = calculate_document(calc_input) if calc_input else None
 
-    styles = getSampleStyleSheet()
-    story = [
-        Paragraph("<b>UNSIGNED CORRECTED REVISION DRAFT — REQUIRES FRESH AUTHORISATION</b>",
-                  styles["Normal"]),
-        Spacer(1, 4 * mm),
-        Paragraph(title, styles["Title"]),
-        Paragraph(subtitle, styles["Italic"]),
-        Spacer(1, 3 * mm),
-        Paragraph(f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')} "
-                  f"· Source pages: {doc.page_count} · Original signatures intentionally omitted.",
-                  styles["BodyText"]),
-        Spacer(1, 6 * mm),
-    ]
-
-    if calc:
-        rows = [["#", "Description", "Qty", "Unit Price", "Tax %", "Taxable", "Tax", "Total"]]
-        for line in calc["lines"]:
-            rows.append([
-                str(line["line"]),
-                str(line["description"]),
-                str(line["quantity"]),
-                str(line["unit_price"]),
-                f"{line['tax_rate']}%",
-                str(line["taxable"]),
-                str(line["tax"]),
-                str(line["total"]),
-            ])
-        table = Table(rows, repeatRows=1)
-        table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, -1), 8.5),
-            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
-            ("ALIGN", (2, 1), (-1, -1), "RIGHT"),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
-        ]))
-        story.append(table)
-        story.append(Spacer(1, 5 * mm))
-        story.append(Paragraph(
-            f"Subtotal: {calc['subtotal']} {calc['currency']} &nbsp;|&nbsp; "
-            f"Tax ({calc['tax_mode'].upper()}): {calc['tax_total']} &nbsp;|&nbsp; "
-            f"Round-off: {calc['round_off']} &nbsp;|&nbsp; "
-            f"<b>Grand Total: {calc['grand_total_formatted']} {calc['currency']}</b>",
-            styles["BodyText"],
-        ))
-        story.append(Paragraph(f"Amount in words: <i>{calc['amount_in_words']}</i>", styles["BodyText"]))
-        story.append(Spacer(1, 5 * mm))
-
-    if notes:
-        story.append(Paragraph("<b>Revision notes</b>", styles["Heading3"]))
-        story.append(Paragraph(notes.replace("\n", "<br/>"), styles["BodyText"]))
-
-    story.append(Spacer(1, 10 * mm))
-    story.append(Paragraph("Authorised signatory: ____________________________ &nbsp;&nbsp; Date: ______________",
-                           styles["BodyText"]))
-
-    pdf_doc = SimpleDocTemplate(output, pagesize=A4, title=title, author="Aaira PDF Studio")
-    pdf_doc.build(story)
+    source_signed = bool(doc.get_sigflags() and doc.get_sigflags() > 0)
+    has_visual_marks = any(
+        region.kind != "cryptographic_signature"
+        for layout in (context.get("pre_edit_layouts") or {}).values()
+        for region in layout.protected_regions
+    )
+    layout_meta = build_corrected_draft_pdf(
+        output_path=output,
+        title=title,
+        subtitle=subtitle,
+        notes=notes,
+        calc=calc,
+        source_page_count=doc.page_count,
+        source_signed=source_signed,
+        source_has_visual_marks=has_visual_marks,
+    )
     return {
         "status": "ok",
         "message": "Generated unsigned corrected revision draft PDF",
         "pages": [],
         "outputs": [output],
-        "details": {"output": output, "calculation": calc},
+        "details": {"output": output, "calculation": calc, "layout": layout_meta},
         "requires_review": True,
     }
 

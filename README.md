@@ -6,9 +6,9 @@ returns a structured JSON *modification plan*; a deterministic Python engine
 then validates and executes only the approved operations, and a validation pass
 verifies the result. Nothing leaves the Mac.
 
-- **UI**: SwiftUI + AppKit + PDFKit (three-column desktop layout)
+- **UI**: SwiftUI + AppKit + PDFKit + Core Text (three-column desktop layout)
 - **AI**: any OpenAI-compatible local server (oMLX by default on `http://127.0.0.1:8000/v1`)
-- **Engine**: Python 3.11+ with PyMuPDF, Poppler, QPDF, Tesseract, plus optional Ghostscript, OCRmyPDF, OpenCV, `pytesseract`, and `scikit-image`
+- **Engine**: Python 3.11+ with PyMuPDF, ReportLab, fontTools, Poppler, QPDF, Tesseract, plus optional Ghostscript, OCRmyPDF, OpenCV, `pytesseract`, and `scikit-image`
 - **Minimum OS**: macOS 14 · **Architecture**: Apple Silicon (arm64)
 
 ---
@@ -39,14 +39,21 @@ prompt injection inside a PDF.
   (synchronized side-by-side), and **Diff** (blended crimson overlay images with
   changed-pixel percentages, connected diff regions, and optional SSIM).
 - Cumulative edit history with undo/redo replay and rollback on failure.
-- Validation-gated export: **Save As / Export** is disabled when verification
-  fails, and source overwrites are refused. Export writes the validation report
-  and checksums alongside the output, and side outputs (extracted pages, text,
+- Validation-gated export across six categories (**Structural**, **Semantic**,
+  **Typography**, **Layout**, **Financial**, and **Document Integrity**):
+  **Save As / Export** is blocked when any critical check fails, and source
+  overwrites are refused. Export writes the categorized validation report and
+  checksums alongside the output, and side outputs (extracted pages, text,
   tables, drafts) can be revealed or saved directly from the panel.
-- Deterministic financial calculations (`Decimal`) with CGST/SGST penny-drift
-  protection, VAT support, configurable rounding modes, per-rate tax totals,
-  page subtotal reconciliation, Indian/international formatting, and
-  amount-in-words.
+- Typography and layout constraint engine: Apple Core Text + Python `fontTools`
+  with Regular/Medium/Semibold/Bold weights, Unicode currency support (`₹`, `€`, `£`),
+  column-consistent sizing/weight inference, cell boundary containment, and
+  ReportLab table generation for corrected drafts.
+- Deterministic financial calculations (`Decimal`) with equal-rate CGST/SGST
+  reconciliation (no silent penny-drift alteration), VAT/IGST support,
+  per-line and aggregate rounding modes (`half_up`, `half_even`, `down`),
+  per-rate tax totals, multi-page summary reconciliation, Indian/international
+  grouping, and amount-in-words.
 - Local-only networking by default (loopback or `.local` hosts), Keychain for
   the optional API key, sanitized `os.Logger` diagnostics with an opt-in toggle
   for storing document text, and per-job private workspaces.
@@ -81,6 +88,19 @@ Scripts/verify_dependencies.sh
 # 3. Build and stage the app (strips Python tests and caches before signing)
 Scripts/build_app.sh            # Release, staged at "build/Aaira PDF Studio.app"
 ```
+
+### Supported Python Versions & Troubleshooting
+
+- **Supported Python versions**: Python **3.11–3.15** inside the dedicated virtual environment at `~/Library/Application Support/AairaPDFStudio/python-env`. **Python 3.14 (`python@3.14`)** is recommended for precompiled ARM64 wheel availability.
+- **Explicit runtime selection**: Pass `--python python@3.14` (or a path to any Python 3.11+ binary) to `Scripts/install_dependencies.sh` without modifying your global Homebrew `python3` symlink:
+  ```bash
+  Scripts/install_dependencies.sh --yes --with-optional --python python@3.14
+  ```
+- **Broken virtual environment after a Homebrew Python upgrade**: If Homebrew upgrades Python and the existing venv fails to start or import modules, `DependencyManager` flags the venv as broken in **Settings -> Dependencies**. Safely recreate it with:
+  ```bash
+  Scripts/install_dependencies.sh --recreate-venv --with-optional --yes
+  ```
+- **`scikit-image` source build / `env: python: No such file or directory`**: The installer prepends `$VENV/bin` to `PATH`, prefers precompiled wheels (`--prefer-binary`), and installs each optional package independently so one optional failure never aborts core installation. If `scikit-image` is unavailable, Aaira PDF Studio automatically falls back to its built-in OpenCV/NumPy SSIM comparison engine.
 
 `install_dependencies.sh` installs Homebrew formulae and Python packages into
 `~/Library/Application Support/AairaPDFStudio/python-env` using the pinned
@@ -229,9 +249,11 @@ for signed or financial documents.
 - Model output is treated as untrusted data: unknown operations, unknown keys,
   out-of-range pages, invalid rectangles, unauthorized file paths, and invalid
   parameters are rejected.
-- Cryptographic signature status is shown as read-only inspection metadata
-  without warning banners or apply-time confirmation prompts; modifying a file
-  still writes to a separate copy without altering the original PDF.
+- Cryptographic signature fields and visual authorization marks/stamps are
+  detected separately during inspection; mutating a signed or stamped PDF emits
+  plan and inspection warnings, prompts for apply-time confirmation, records an
+  integrity validation finding, and preserves the original signed document
+  untouched without copying signatures or stamps to corrected outputs.
 - Diagnostic logs redact bearer tokens, API keys, home-directory usernames, and
   document text fields by default.
 

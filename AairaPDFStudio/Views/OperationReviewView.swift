@@ -139,21 +139,54 @@ struct OperationReviewView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    ForEach(validation.checks) { check in
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: check.isFailure ? "xmark.octagon.fill"
-                                  : (check.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
-                                .foregroundStyle(check.isFailure ? .red : (check.isWarning ? .orange : .green))
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(check.name).font(.caption.weight(.semibold))
-                                if !check.detail.isEmpty {
-                                    Text(check.detail)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
+                    ForEach(ValidationCategory.allCases) { category in
+                        let catChecks = validation.checks(in: category)
+                        if !catChecks.isEmpty {
+                            let catFail = catChecks.contains(where: \.isFailure)
+                            let catWarn = catChecks.contains(where: \.isWarning)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: category.systemImage)
+                                        .font(.caption)
+                                        .foregroundStyle(catFail ? .red : (catWarn ? .orange : .green))
+                                    Text(category.title)
+                                        .font(.caption.weight(.semibold))
+                                    Badge(
+                                        text: catFail ? "Failed" : (catWarn ? "Warning" : "Passed"),
+                                        color: catFail ? .red : (catWarn ? .orange : .green)
+                                    )
+                                }
+                                ForEach(catChecks) { check in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: check.isFailure ? "xmark.octagon.fill"
+                                              : (check.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
+                                            .foregroundStyle(check.isFailure ? .red : (check.isWarning ? .orange : .green))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 5) {
+                                                Text(check.name).font(.caption.weight(.medium))
+                                                if check.isFailure {
+                                                    Badge(text: "critical", color: .red)
+                                                } else if check.isWarning {
+                                                    Badge(text: "warning", color: .orange)
+                                                }
+                                                if let pagesLabel = check.affectedPagesLabel {
+                                                    Badge(text: pagesLabel, color: .secondary)
+                                                }
+                                            }
+                                            if !check.detail.isEmpty {
+                                                Text(check.detail)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .textSelection(.enabled)
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.leading, 8)
                                 }
                             }
-                            Spacer()
+                            .padding(8)
+                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                         }
                     }
                 } else {

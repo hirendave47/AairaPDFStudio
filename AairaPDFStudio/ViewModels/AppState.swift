@@ -227,6 +227,12 @@ final class AppState: ObservableObject {
                 return ocr.isLowConfidence
             }
         let uniqueLow = Array(Set(lowConfidence)).sorted()
+        if hasMutating && (info.signatures.signed || info.signatures.hasSignatureFields) {
+            reasons.append("This document has cryptographic signature(s). Applying mutating edits writes an unsigned modified copy and invalidates the digital signature(s); the original signed PDF remains untouched.")
+        }
+        if hasMutating && info.signatures.hasVisualAuthorizationMarks {
+            reasons.append("Visual authorization marks or stamps were detected. Materially altered documents require fresh authorisation rather than relying on prior stamps/signatures.")
+        }
         if hasMutating && !uniqueLow.isEmpty {
             let list = uniqueLow.map(String.init).joined(separator: ", ")
             reasons.append("Scanned page(s) \(list) have low OCR confidence. Double-check the targets before writing output.")
@@ -1426,8 +1432,17 @@ final class AppState: ObservableObject {
                  "status": operation.status ?? "", "message": operation.message ?? ""]
             },
             "validation_status": executionResult.verification?.status ?? "unknown",
+            "export_blocked": executionResult.verification?.failed ?? false,
             "validation": (executionResult.verification?.checks ?? []).map { check in
-                ["name": check.name, "status": check.status, "detail": check.detail]
+                [
+                    "id": check.checkID,
+                    "name": check.name,
+                    "category": check.resolvedCategory.rawValue,
+                    "severity": check.resolvedSeverity,
+                    "status": check.status,
+                    "detail": check.detail,
+                    "affected_pages": check.affectedPages ?? []
+                ] as [String: Any]
             },
             "warnings": executionResult.warnings,
             "side_outputs": executionResult.sideOutputs.map(\.lastPathComponent),

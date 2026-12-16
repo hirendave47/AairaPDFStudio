@@ -69,7 +69,7 @@ final class DependencyManager: ObservableObject {
         ("fontTools", "fonttools", false, "Run Scripts/install_dependencies.sh"),
         ("cv2", "OpenCV", false, "Run Scripts/install_dependencies.sh --with-optional"),
         ("pytesseract", "pytesseract", false, "Run Scripts/install_dependencies.sh --with-optional"),
-        ("skimage", "scikit-image", false, "Run Scripts/install_dependencies.sh --with-optional")
+        ("skimage", "scikit-image", false, "Optional (OpenCV/NumPy SSIM fallback active). Run Scripts/install_dependencies.sh --with-optional")
     ]
 
     func refresh(pythonPreference: String?, virtualEnvPreference: String? = nil) async {
@@ -93,13 +93,16 @@ final class DependencyManager: ObservableObject {
         let pyHint: String
         if !pyExists {
             pyStatus = .missing
-            pyHint = "Install with: brew install python"
+            pyHint = "Install with: brew install python@3.14"
+        } else if pyVer == nil {
+            pyStatus = .error
+            pyHint = "Python executable failed to run (possibly broken after Homebrew upgrade). Re-run Scripts/install_dependencies.sh --recreate-venv"
         } else if let pyVer, !Self.isPythonSupported(pyVer) {
             pyStatus = .outdated
-            pyHint = "Python 3.11 or newer is required (brew install python)."
+            pyHint = "Python 3.11 or newer is required (brew install python@3.14)."
         } else {
             pyStatus = .ready
-            pyHint = "Install with: brew install python"
+            pyHint = "Install with: brew install python@3.14"
         }
 
         results.append(Dependency(
@@ -115,14 +118,32 @@ final class DependencyManager: ObservableObject {
             hint: "Reinstall the application; the Python engine resources are missing."
         ))
 
-        let venvVersion: String? = venv.exists ? (venv.isCustom ? "custom" : (venv.isLegacy ? "legacy fallback" : "primary")) : nil
-        let venvHint = venv.isLegacy
-            ? "Using existing legacy AIPDFEditor environment; run Scripts/install_dependencies.sh to migrate to AairaPDFStudio."
-            : "Run Scripts/install_dependencies.sh"
+        let venvHealthy = venv.exists ? await PythonBridge.isVirtualEnvHealthy(pythonExecutable: venv.path) : false
+        let venvStatus: Status
+        let venvVersion: String?
+        let venvHint: String
+        if !venv.exists {
+            venvStatus = .missing
+            venvVersion = nil
+            venvHint = "Run Scripts/install_dependencies.sh"
+        } else if !venvHealthy {
+            venvStatus = .error
+            venvVersion = "broken"
+            venvHint = "Virtual environment is broken (e.g. after a Homebrew Python upgrade). Run: Scripts/install_dependencies.sh --recreate-venv --yes"
+            if lastError == nil {
+                lastError = "Python virtual environment at \(venv.path) is broken and needs recreation."
+            }
+        } else {
+            venvStatus = .ready
+            venvVersion = venv.isCustom ? "custom" : (venv.isLegacy ? "legacy fallback" : "primary")
+            venvHint = venv.isLegacy
+                ? "Using existing legacy AIPDFEditor environment; run Scripts/install_dependencies.sh to migrate to AairaPDFStudio."
+                : "Run Scripts/install_dependencies.sh"
+        }
         results.append(Dependency(
             id: "venv", name: "Dedicated virtual environment", kind: "environment", required: true,
             path: venv.path, version: venvVersion,
-            status: venv.exists ? .ready : .missing,
+            status: venvStatus,
             hint: venvHint
         ))
 

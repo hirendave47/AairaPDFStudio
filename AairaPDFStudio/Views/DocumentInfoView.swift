@@ -137,6 +137,10 @@ struct DocumentInfoView: View {
                             KeyValueRow(key: "Printing", value: (info.permissions.canPrint ?? true) ? "Allowed" : "Restricted")
                             KeyValueRow(key: "Copying", value: (info.permissions.canCopy ?? true) ? "Allowed" : "Restricted")
                             KeyValueRow(key: "Modification", value: (info.permissions.canModify ?? true) ? "Allowed" : "Restricted")
+                            KeyValueRow(key: "Cryptographic sigs", value: info.signatures.signed ? "Present (verified/embedded)" : (info.signatures.hasSignatureFields ? "Signature field(s) present" : "None"))
+                            if let marks = info.signatures.visualMarks, !marks.isEmpty {
+                                KeyValueRow(key: "Visual auth marks", value: "\(marks.count) stamp/signature region(s) (non-cryptographic)")
+                            }
                             if let linearized = info.permissions.linearized {
                                 KeyValueRow(key: "Linearized", value: linearized ? "Yes" : "No")
                             }

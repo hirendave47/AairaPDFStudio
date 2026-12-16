@@ -133,6 +133,17 @@ def _execute(request: dict) -> dict:
             for i in range(doc.page_count)
             if doc[i].get_text("text").strip()
         }
+        source_has_sig_fields = False
+        try:
+            sig_flags = doc.get_sigflags()
+            source_has_sig_fields = bool(sig_flags is not None and sig_flags > 0)
+            if not source_has_sig_fields:
+                for page in doc:
+                    if any(getattr(w, "field_type", None) == pymupdf.PDF_WIDGET_TYPE_SIGNATURE for w in (page.widgets() or [])):
+                        source_has_sig_fields = True
+                        break
+        except Exception:
+            source_has_sig_fields = False
 
         compression_level = str(args.get("compression_level") or "lossless").lower()
         context = {
@@ -143,6 +154,10 @@ def _execute(request: dict) -> dict:
             "image_quality": int(args.get("image_quality", 92)),
             "save_options": {"garbage": 3, "deflate": True},
             "mutated": False,
+            "layout_placements": [],
+            "pre_edit_layouts": {},
+            "protected_touches": [],
+            "approved_edit_regions": {},
         }
         raw_sidecar = args.get("ocr_sidecar")
         if raw_sidecar:
@@ -252,9 +267,24 @@ def _execute(request: dict) -> dict:
 
     os.replace(temp_output, output_path)
 
+    pre_edit_rules = {
+        str(pno): {
+            "vertical_rules": layout.vertical_rules,
+            "horizontal_rules": layout.horizontal_rules,
+        }
+        for pno, layout in (context.get("pre_edit_layouts") or {}).items()
+    }
+    localized_ops = {"remove_text", "replace_text", "add_text", "redact_region"}
+    op_types = {op.get("type") for op in operations if OPERATIONS.get(op.get("type"), {}).get("mutates", False)}
+    localized_edits_only = bool(op_types) and op_types <= localized_ops and not structural_page_change
+
     expected_validation: dict = {
         "page_count": final_page_count,
         "original_sha256": source_sha,
+        "source_path": str(source),
+        "source_signed": source_has_sig_fields,
+        "source_has_signature_fields": source_has_sig_fields,
+        "mutated": bool(context.get("mutated")),
         "ocr_language": args.get("ocr_language", "eng"),
         "absent_text": [
             {"text": item["text"], "pages": _pages_list(item["pages"], final_page_count)}
@@ -266,6 +296,14 @@ def _execute(request: dict) -> dict:
         ],
         "rotations": {} if structural_page_change else rotations,
         "reconciliations": reconciliations,
+        "layout_placements": context.get("layout_placements") or [],
+        "pre_edit_rules": pre_edit_rules,
+        "protected_touches": context.get("protected_touches") or [],
+        "approved_edit_regions": {
+            str(k): v for k, v in (context.get("approved_edit_regions") or {}).items()
+        },
+        "localized_edits_only": localized_edits_only,
+        "touched_pages": sorted(touched_pages),
     }
     if not structural_page_change:
         expected_validation["page_sizes"] = {
